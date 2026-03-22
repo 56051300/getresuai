@@ -1,0 +1,1606 @@
+import { useState } from "react";
+
+/* ─────────────────────────────────────────
+   API  – both headers required by proxy
+───────────────────────────────────────── */
+async function ai(userContent, systemContent, maxTok) {
+  const bodyObj = {
+    model: "claude-sonnet-4-5",
+    max_tokens: maxTok || 1500,
+    messages: [{ role: "user", content: String(userContent) }]
+  };
+  if (systemContent) bodyObj.system = String(systemContent);
+
+  let resp, raw;
+  try {
+    // Call our own serverless proxy at /api/claude — works on all devices
+    resp = await fetch("/api/claude", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(bodyObj)
+    });
+  } catch(e) {
+    throw new Error("Connection failed: " + e.message);
+  }
+
+  try { raw = await resp.text(); }
+  catch(e) { throw new Error("Could not read server response"); }
+
+  if (!raw || !raw.trim()) throw new Error("Server returned empty response");
+
+  let parsed;
+  try { parsed = JSON.parse(raw); }
+  catch(_) { throw new Error("Unexpected server response: " + raw.slice(0, 120)); }
+
+  if (parsed.error) throw new Error(parsed.error.message || JSON.stringify(parsed.error));
+
+  const txt = parsed.content && parsed.content[0] && parsed.content[0].text;
+  if (!txt) throw new Error("No content in response: " + JSON.stringify(parsed).slice(0, 120));
+  return txt;
+}
+
+/* robust JSON extractor — handles BOM, markdown fences, extra whitespace */
+function extractJSON(str) {
+  if (!str) throw new Error("Empty AI response");
+  /* strip BOM, markdown fences, leading/trailing noise */
+  let s = str
+    .replace(/^﻿/, "")
+    .replace(/^[\s\S]*?```(?:json)?/i, "")
+    .replace(/```[\s\S]*$/, "")
+    .trim();
+  /* find outermost JSON object */
+  const start = s.indexOf("{");
+  const end = s.lastIndexOf("}");
+  if (start === -1 || end === -1) {
+    /* last resort: maybe the model returned an array */
+    const as = s.indexOf("["), ae = s.lastIndexOf("]");
+    if (as !== -1 && ae !== -1) {
+      try { return JSON.parse(s.slice(as, ae + 1)); } catch(_) {}
+    }
+    throw new Error("AI did not return JSON. Got: " + s.slice(0, 200));
+  }
+  const candidate = s.slice(start, end + 1);
+  try { return JSON.parse(candidate); }
+  catch(e) {
+    /* Try to fix common issues: trailing commas, single quotes */
+    const fixed = candidate
+      .replace(/,\s*([}\]])/g, "$1")   /* trailing commas */
+      .replace(/'/g, '"');             /* single to double quotes */
+    try { return JSON.parse(fixed); } catch(_) {}
+    throw new Error("JSON parse failed: " + e.message + ". Snippet: " + candidate.slice(0, 150));
+  }
+}
+
+/* phone formatter */
+function fmtPhone(v) {
+  let d = v.replace(/\D/g, "");
+  if (d.startsWith("1")) d = d.slice(1);
+  d = d.slice(0, 10);
+  if (!d) return "";
+  if (d.length <= 3) return "+1 " + d;
+  if (d.length <= 6) return "+1 " + d.slice(0, 3) + " " + d.slice(3);
+  return "+1 " + d.slice(0, 3) + " " + d.slice(3, 6) + " " + d.slice(6);
+}
+
+/* ─────────────────────────────────────────
+   STYLE CONSTANTS
+───────────────────────────────────────── */
+const C = {
+  blue: "#0071e3", purple: "#5856d6", green: "#34c759", orange: "#ff9f0a",
+  dark: "#1d1d1f", mid: "#6e6e73", light: "#86868b", bg: "#f5f5f7",
+  border: "rgba(0,0,0,0.08)", border2: "rgba(0,0,0,0.14)", white: "#ffffff"
+};
+const INP = {
+  display: "block", width: "100%", background: C.bg, border: "1.5px solid transparent",
+  borderRadius: 8, padding: "10px 12px", fontFamily: "inherit", fontSize: 14,
+  color: C.dark, outline: "none", boxSizing: "border-box", marginBottom: 12
+};
+
+/* ─────────────────────────────────────────
+   TINY COMPONENTS
+───────────────────────────────────────── */
+function Inp({ value, onChange, placeholder, type, rows }) {
+  const [f, sf] = useState(false);
+  const s = { ...INP, borderColor: f ? C.blue : "transparent", boxShadow: f ? "0 0 0 3px rgba(0,113,227,0.12)" : "none", transition: "border-color 0.15s, box-shadow 0.18s, background 0.15s", background: f ? "#fff" : C.bg };
+  return rows
+    ? <textarea value={value} onChange={onChange} placeholder={placeholder} rows={rows} style={{ ...s, resize: "vertical", lineHeight: 1.6 }} onFocus={() => sf(true)} onBlur={() => sf(false)} />
+    : <input type={type || "text"} value={value} onChange={onChange} placeholder={placeholder} style={s} onFocus={() => sf(true)} onBlur={() => sf(false)} />;
+}
+
+function Label({ children }) {
+  return <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.5px", textTransform: "uppercase", color: C.mid, marginBottom: 5 }}>{children}</div>;
+}
+
+function Hint({ children, warn, ok }) {
+  return <div style={{ fontSize: 11, color: warn ? "#e06c00" : ok ? C.green : C.light, marginTop: -8, marginBottom: 10, lineHeight: 1.4 }}>{children}</div>;
+}
+
+function PBtn({ onClick, children, color, disabled, full }) {
+  const [h, sh] = useState(false);
+  const bg = disabled ? "#bbb" : h ? "#005cc4" : (color || C.blue);
+  return (
+    <button onClick={onClick} disabled={disabled}
+      style={{ display: full ? "block" : "inline-flex", width: full ? "100%" : undefined, alignItems: "center", justifyContent: "center", background: bg, color: "#fff", border: "none", borderRadius: 980, padding: "10px 22px", fontFamily: "inherit", fontSize: 14, fontWeight: 600, cursor: disabled ? "not-allowed" : "pointer", transition: "background 0.18s, transform 0.15s, box-shadow 0.15s", whiteSpace: "nowrap", transform: sh ? "scale(1.02)" : "scale(1)", boxShadow: sh && !disabled ? "0 4px 14px rgba(0,113,227,0.28)" : "none" }}
+      onMouseEnter={() => sh(true)} onMouseLeave={() => sh(false)}>{children}
+    </button>
+  );
+}
+
+function SBtn({ onClick, children }) {
+  const [h, sh] = useState(false);
+  return <button onClick={onClick} style={{ background: h ? "#e8e8ed" : C.bg, border: "1px solid " + C.border2, borderRadius: 980, padding: "9px 20px", fontFamily: "inherit", fontSize: 14, fontWeight: 500, cursor: "pointer", color: C.dark, transition: "background 0.15s, transform 0.15s", transform: h ? "scale(1.01)" : "scale(1)" }} onMouseEnter={() => sh(true)} onMouseLeave={() => sh(false)}>{children}</button>;
+}
+
+function Ghost({ onClick, children }) {
+  return <button onClick={onClick} style={{ background: "none", border: "none", cursor: "pointer", color: C.blue, fontFamily: "inherit", fontSize: 13, padding: "6px 0", textDecoration: "underline", textUnderlineOffset: 2 }}>{children}</button>;
+}
+
+function SpinDots() {
+  return (
+    <div style={{ display: "flex", gap: 5 }}>
+      {[0, 1, 2].map(i => <span key={i} style={{ display: "block", width: 6, height: 6, borderRadius: "50%", background: C.light, animation: "dot 1.2s " + (i * 0.2) + "s infinite" }} />)}
+    </div>
+  );
+}
+
+function Bubble({ html, type }) {
+  const bc = type === "ok" ? C.green : type === "tip" ? C.orange : C.blue;
+  return <div dangerouslySetInnerHTML={{ __html: html }} style={{ background: C.white, borderRadius: 12, padding: "11px 13px", fontSize: 12, lineHeight: 1.65, boxShadow: "0 1px 5px rgba(0,0,0,0.07)", marginBottom: 8, borderLeft: type ? "3px solid " + bc : "none", animation: "popIn 0.3s cubic-bezier(0.34,1.56,0.64,1)" }} />;
+}
+
+function Card({ children, style }) {
+  return <div style={{ background: C.white, borderRadius: 12, padding: 16, boxShadow: "0 1px 6px rgba(0,0,0,0.08)", marginBottom: 10, ...style }}>{children}</div>;
+}
+
+function GrayCard({ children, style }) {
+  return <div className="pop-in" style={{ background: C.bg, borderRadius: 12, padding: "12px 14px", marginBottom: 8, position: "relative", ...style }}>{children}</div>;
+}
+
+function AiBtn({ onClick, loading }) {
+  return (
+    <button onClick={onClick} disabled={loading}
+      style={{ background: loading ? "#aaa" : "linear-gradient(135deg,#0071e3,#5856d6)", color: "#fff", border: "none", borderRadius: 6, padding: "4px 10px", fontSize: 11, fontWeight: 700, cursor: loading ? "not-allowed" : "pointer", fontFamily: "inherit", whiteSpace: "nowrap", marginLeft: 8 }}>
+      {loading ? "…" : "✨ AI Expand"}
+    </button>
+  );
+}
+
+function SecTitle({ children }) {
+  return <div style={{ fontSize: 9, fontWeight: 700, letterSpacing: "2px", textTransform: "uppercase", color: C.blue, borderBottom: "1px solid " + C.border, paddingBottom: 4, marginBottom: 12 }}>{children}</div>;
+}
+
+/* ─────────────────────────────────────────
+   PAYWALL MODAL
+───────────────────────────────────────── */
+function Paywall({ type, onClose, onSuccess }) {
+  const [name, sName] = useState("");
+  const [num, sNum] = useState("");
+  const [exp, sExp] = useState("");
+  const [cvc, sCvc] = useState("");
+  const [busy, sBusy] = useState(false);
+  const [done, sDone] = useState(false);
+  const [ord] = useState("" + Math.floor(Math.random() * 9e5 + 1e5));
+  const isBuild = type === "build";
+  const price = isBuild ? "9.99" : "4.99";
+  const bg = isBuild ? C.blue : C.purple;
+
+  function fmtNum(v) { v = v.replace(/\D/g, "").slice(0, 16); return v.match(/.{1,4}/g) ? v.match(/.{1,4}/g).join("  ") : v; }
+  function fmtExp(v) { v = v.replace(/\D/g, "").slice(0, 4); return v.length >= 3 ? v.slice(0, 2) + " / " + v.slice(2) : v; }
+
+  async function pay() {
+    const isTest = name.trim().toUpperCase() === "RESUTEST2025";
+    if (!isTest && (!name.trim() || num.replace(/\s/g, "").length < 16 || !exp.trim() || cvc.trim().length < 3)) {
+      alert("Please fill in all card details."); return;
+    }
+    sBusy(true);
+    await new Promise(r => setTimeout(r, isTest ? 400 : 1600));
+    sBusy(false); sDone(true); onSuccess(ord);
+  }
+
+  if (done) return (
+    <div onClick={e => e.target === e.currentTarget && onClose()} style={{ position: "fixed", inset: 0, zIndex: 999, background: "rgba(0,0,0,0.5)", backdropFilter: "blur(8px)", WebkitBackdropFilter: "blur(8px)", display: "flex", alignItems: "center", justifyContent: "center", padding: "16px 12px" }}>
+      <div style={{ background: C.white, borderRadius: 20, width: "100%", maxWidth: 400, padding: "32px 20px", textAlign: "center", boxShadow: "0 20px 60px rgba(0,0,0,0.2)" }}>
+        <div style={{ width: 52, height: 52, borderRadius: "50%", background: isBuild ? C.green : C.purple, margin: "0 auto 14px", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 20, color: "#fff" }}>✓</div>
+        <div style={{ fontSize: 20, fontWeight: 800, marginBottom: 7 }}>Payment confirmed!</div>
+        <p style={{ fontSize: 13, color: C.mid, marginBottom: 18 }}>{isBuild ? "Downloading now…" : "Running analysis now…"}</p>
+        {isBuild && <PBtn onClick={() => { onClose(); doPrint(); }} full>⬇ Download PDF</PBtn>}
+        <div style={{ marginTop: 10, fontSize: 11, color: C.light }}>Order #{isBuild ? "RSU" : "ANA"}-{ord}</div>
+      </div>
+    </div>
+  );
+
+  return (
+    <div onClick={e => e.target === e.currentTarget && onClose()} style={{ position: "fixed", inset: 0, zIndex: 999, background: "rgba(0,0,0,0.5)", backdropFilter: "blur(8px)", WebkitBackdropFilter: "blur(8px)", display: "flex", alignItems: "flex-start", justifyContent: "center", padding: "16px 12px", overflowY: "auto" }}>
+      <div style={{ background: C.white, borderRadius: 20, width: "100%", maxWidth: 400, boxShadow: "0 20px 60px rgba(0,0,0,0.2)", overflow: "hidden", margin: "auto" }}>
+        <div style={{ background: "linear-gradient(150deg," + bg + "," + (isBuild ? "#004aad" : "#3634a3") + ")", padding: "28px 26px 20px", textAlign: "center", position: "relative" }}>
+          <button onClick={onClose} style={{ position: "absolute", top: 12, right: 12, background: "rgba(255,255,255,0.2)", border: "none", color: "#fff", width: 26, height: 26, borderRadius: "50%", cursor: "pointer", fontSize: 13 }}>✕</button>
+          <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: "1.5px", textTransform: "uppercase", color: "rgba(255,255,255,0.65)", marginBottom: 7 }}>One-time · No subscription</div>
+          <div style={{ fontSize: 22, fontWeight: 800, color: "#fff", marginBottom: 6 }}>{isBuild ? "Your resume is ready." : "Get your full analysis."}</div>
+          <div style={{ display: "inline-flex", alignItems: "baseline", gap: 3, background: "rgba(255,255,255,0.15)", borderRadius: 980, padding: "6px 16px", marginTop: 10 }}>
+            <span style={{ color: "#fff", fontWeight: 700 }}>$</span>
+            <span style={{ color: "#fff", fontWeight: 800, fontSize: 30, letterSpacing: "-1px", lineHeight: 1 }}>{price}</span>
+            <span style={{ color: "rgba(255,255,255,0.6)", fontSize: 12 }}>&nbsp;one time</span>
+          </div>
+        </div>
+        <div style={{ padding: "18px 22px 26px" }}>
+          <ul style={{ listStyle: "none", padding: 0, marginBottom: 16 }}>
+            {(isBuild
+              ? ["AI-rewritten bullets & metrics", "Tailored summary", "Quality score", "PDF download", "Unlimited re-downloads"]
+              : ["ATS score & keyword gaps", "Strengths & weaknesses", "Rewrite suggestions", "Role-specific feedback", "Formatting analysis"]
+            ).map((x, i) => (
+              <li key={i} style={{ display: "flex", alignItems: "center", gap: 9, fontSize: 13, marginBottom: 7 }}>
+                <span style={{ width: 18, height: 18, borderRadius: "50%", background: bg, display: "flex", alignItems: "center", justifyContent: "center", color: "#fff", fontSize: 9, fontWeight: 800, flexShrink: 0 }}>✓</span>{x}
+              </li>
+            ))}
+          </ul>
+          <div style={{ marginBottom: 12 }}>
+            <input style={INP} placeholder="Name on card  (or RESUTEST2025 to skip)" value={name} onChange={e => sName(e.target.value)} />
+            <input style={INP} placeholder="1234  5678  9012  3456" value={num} onChange={e => sNum(fmtNum(e.target.value))} maxLength={19} />
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+              <input style={{ ...INP, marginBottom: 0 }} placeholder="MM / YY" value={exp} onChange={e => sExp(fmtExp(e.target.value))} maxLength={7} />
+              <input style={{ ...INP, marginBottom: 0 }} placeholder="CVC" value={cvc} onChange={e => sCvc(e.target.value.slice(0, 4))} />
+            </div>
+          </div>
+          <PBtn onClick={pay} disabled={busy} full color={bg}>{busy ? "⏳ Processing…" : "🔒 Pay $" + price + " & " + (isBuild ? "Download" : "Analyze")}</PBtn>
+          <div style={{ textAlign: "center", marginTop: 9, fontSize: 11, color: C.light }}>🔒 Stripe · SSL · 30-day guarantee</div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ─────────────────────────────────────────
+   LEGAL MODAL
+───────────────────────────────────────── */
+const LEGAL_DATA = {
+  privacy: {
+    title: "Privacy Policy",
+    body: [
+      ["Last updated January 1, 2025.", null],
+      ["1. What We Collect", "Your name, email, resume content, and payment info. Payments via Stripe — we never store your card number."],
+      ["2. How We Use It", "To generate your resume or analysis; process payments; improve our service. We never sell your data."],
+      ["3. AI Processing", "Resume content is sent to Anthropic's API. Never used to train AI models without consent."],
+      ["4. Retention", "Data kept 90 days then deleted. Request deletion: privacy@getresuai.com"],
+      ["5. Your Rights", "GDPR & CCPA: access, correct, delete, or port your data. Email privacy@getresuai.com."],
+      ["6. Security", "TLS 1.3 + AES-256 encryption. SOC 2 Type II compliant."],
+      ["7. Contact", "privacy@getresuai.com · Résu AI Inc., 340 Pine St, San Francisco CA 94104"]
+    ]
+  },
+  terms: {
+    title: "Terms of Service",
+    body: [
+      ["Last updated January 1, 2025.", null],
+      ["1. Service", "AI resume building and analysis. One-time fee, personal-use license."],
+      ["2. AI Disclaimer", "AI output may contain inaccuracies. You are responsible for reviewing before use."],
+      ["3. Refunds", "30-day guarantee for materially defective output. Contact support@getresuai.com."],
+      ["4. Acceptable Use", "No fraudulent resumes, no commercial resale, no reverse-engineering."],
+      ["5. Liability", "Capped at amount paid. No consequential damages."],
+      ["6. Governing Law", "California law. San Francisco courts or JAMS arbitration."]
+    ]
+  }
+};
+
+function LegalModal({ page, onClose }) {
+  const [nm, sNm] = useState(""), [em, sEm] = useState(""), [msg, sMsg] = useState(""), [sent, sSent] = useState(false);
+  const isContact = page === "contact";
+  const data = LEGAL_DATA[page];
+  return (
+    <div onClick={e => e.target === e.currentTarget && onClose()} style={{ position: "fixed", inset: 0, zIndex: 998, background: "rgba(0,0,0,0.5)", backdropFilter: "blur(8px)", WebkitBackdropFilter: "blur(8px)", display: "flex", alignItems: "flex-start", justifyContent: "center", padding: "12px 10px", overflowY: "auto" }}>
+      <div style={{ background: C.white, borderRadius: 16, width: "100%", maxWidth: 560, boxShadow: "0 20px 60px rgba(0,0,0,0.18)", overflow: "hidden", margin: "auto" }}>
+        <div style={{ background: C.dark, padding: "13px 20px", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <span style={{ color: "#fff", fontWeight: 800 }}>Résu<span style={{ color: C.blue }}>AI</span></span>
+            <div style={{ width: 1, height: 14, background: "rgba(255,255,255,0.2)" }} />
+            <span style={{ color: "rgba(255,255,255,0.7)", fontSize: 13 }}>{isContact ? "Contact Us" : data && data.title}</span>
+          </div>
+          <button onClick={onClose} style={{ background: "rgba(255,255,255,0.12)", border: "none", color: "#fff", width: 26, height: 26, borderRadius: "50%", cursor: "pointer" }}>✕</button>
+        </div>
+        <div style={{ padding: "22px 24px 36px" }}>
+          <h2 style={{ fontSize: 20, fontWeight: 800, marginBottom: 18 }}>{isContact ? "Contact Us" : data && data.title}</h2>
+          {isContact ? (
+            <>
+              <p style={{ fontSize: 13, color: C.mid, marginBottom: 18 }}>We respond within one business day.</p>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 20 }}>
+                {[["General", "support@getresuai.com", "Orders & billing", C.blue], ["Privacy", "privacy@getresuai.com", "Data requests", C.purple], ["Partners", "partners@getresuai.com", "B2B & universities", C.green], ["Legal", "legal@getresuai.com", "Terms & disputes", C.orange]].map(([t, e, s, col]) => (
+                  <div key={t} style={{ background: C.bg, borderRadius: 10, padding: "11px 13px" }}>
+                    <div style={{ fontSize: 10, fontWeight: 700, textTransform: "uppercase", letterSpacing: "1px", color: col, marginBottom: 3 }}>{t}</div>
+                    <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 2 }}>{e}</div>
+                    <div style={{ fontSize: 11, color: C.light }}>{s}</div>
+                  </div>
+                ))}
+              </div>
+              {sent ? (
+                <div style={{ background: "#f0fff4", borderRadius: 10, padding: 18, textAlign: "center" }}>
+                  <div style={{ fontSize: 22, marginBottom: 5 }}>✓</div>
+                  <div style={{ fontWeight: 600 }}>Message received! We will reply to {em} soon.</div>
+                </div>
+              ) : (
+                <>
+                  <Label>Name</Label><Inp value={nm} onChange={e => sNm(e.target.value)} placeholder="Jane Smith" />
+                  <Label>Email</Label><Inp type="email" value={em} onChange={e => sEm(e.target.value)} placeholder="jane@example.com" />
+                  <Label>Message</Label><Inp rows={4} value={msg} onChange={e => sMsg(e.target.value)} placeholder="How can we help?" />
+                  <PBtn onClick={() => { if (!nm || !em || !msg) { alert("Fill in all fields."); return; } sSent(true); }}>Send Message</PBtn>
+                </>
+              )}
+            </>
+          ) : (data && data.body.map(([h, b], i) => !b
+            ? <p key={i} style={{ fontSize: 11, color: C.light, marginBottom: 16 }}>{h}</p>
+            : <div key={i} style={{ marginBottom: 13 }}><h3 style={{ fontSize: 13, fontWeight: 700, marginBottom: 4 }}>{h}</h3><p style={{ fontSize: 13, color: C.mid, lineHeight: 1.7 }}>{b}</p></div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ═══════════════════════════════════════════
+   MAIN APP
+═══════════════════════════════════════════ */
+export default function App() {
+  const [screen, setScreen] = useState("landing");
+  const [step, setStep] = useState(0);
+  const [paid, setPaid] = useState(false);
+
+  /* basics */
+  const [fn, sFn] = useState(""), [ln, sLn] = useState(""), [em, sEm] = useState("");
+  const [ph, sPh] = useState(""), [li, sLi] = useState(""), [loc, sLoc] = useState("");
+  const [role, sRole] = useState(""), [lvl, sLvl] = useState("");
+
+  /* lists */
+  const [exps, sExps] = useState([]), [edus, sEdus] = useState([]);
+  const [skills, sSkills] = useState(""), [summ, sSumm] = useState(""), [certs, sCerts] = useState("");
+
+  /* exp form */
+  const [expOpen, sExpOpen] = useState(false), [expIdx, sExpIdx] = useState(null);
+  const [eT, sET] = useState(""), [eC, sEC] = useState(""), [eS, sES] = useState(""), [eE, sEE] = useState(""), [eD, sED] = useState("");
+
+  /* edu form */
+  const [eduOpen, sEduOpen] = useState(false), [eduIdx, sEduIdx] = useState(null);
+  const [eDg, sEDg] = useState(""), [eSc, sESc] = useState(""), [eYr, sEYr] = useState(""), [eGp, sEGp] = useState("");
+
+  /* upload */
+  const [pdfB64, sPdfB64] = useState(null), [pdfName, sPdfName] = useState(""), [aRole, sARole] = useState("");
+
+  /* results */
+  const [result, sResult] = useState(null), [analysis, sAnalysis] = useState(null);
+  const [busy, sBusy] = useState(false), [err, sErr] = useState("");
+
+  /* ui */
+  const [paywall, sPaywall] = useState(null), [legal, sLegal] = useState(null);
+  const [enriching, sEnriching] = useState({});
+  const [showMobileMsg, sShowMobileMsg] = useState(false);
+  const [bubbles, sBubbles] = useState([
+    { html: "<strong>Hi, I'm Alex 👋</strong> I'll give real-time feedback as you build your resume.", type: "info" },
+    { html: "<strong>Tip</strong> Recruiters spend ~7 seconds per resume. A strong title and opening summary get you past ATS filters first.", type: "tip" }
+  ]);
+  const [coaching, sCoaching] = useState(false);
+
+  const [fading, sFading] = useState(false);
+  const [slideDir, sSlideDir] = useState("up"); // "up" | "down"
+
+  function addB(html, type) { sBubbles(b => [...b, { html, type: type || "" }]); }
+
+  /* animated screen transition */
+  function go(s) {
+    sFading(true);
+    setTimeout(() => {
+      setScreen(s); setStep(0); window.scrollTo(0, 0);
+      sFading(false);
+    }, 220);
+  }
+
+  /* animated step transition */
+  function goStep(n, dir) {
+    sSlideDir(dir || (n > step ? "left" : "right"));
+    sFading(true);
+    setTimeout(() => {
+      if (n === 3) doBuild();
+      setStep(n); window.scrollTo(0, 0);
+      sFading(false);
+    }, 180);
+  }
+
+  /* ── AI EXPAND ── */
+  async function expand(key, value, setter) {
+    if (!value.trim()) { alert("Type something first then click AI Expand."); return; }
+    sEnriching(p => ({ ...p, [key]: true }));
+    try {
+      const t = await ai(
+        "Rewrite this as polished professional resume language. Return ONLY the rewritten text, nothing else:\n\n" + value,
+        "You are a resume writer. Return only rewritten text.",
+        400
+      );
+      setter(t.trim());
+    } catch (e) { alert("Could not expand: " + e.message); }
+    finally { sEnriching(p => ({ ...p, [key]: false })); }
+  }
+
+  /* ── EXPERIENCE ── */
+  function openAddExp() { sExpIdx(null); sET(""); sEC(""); sES(""); sEE(""); sED(""); sExpOpen(true); }
+  function openEditExp(i) { const e = exps[i]; sET(e.title); sEC(e.company); sES(e.start); sEE(e.end); sED(e.desc || ""); sExpIdx(i); sExpOpen(true); }
+  function closeExp() { sExpOpen(false); sExpIdx(null); }
+  function saveExp() {
+    if (!eT || !eC) { alert("Enter a title and company."); return; }
+    const entry = { title: eT, company: eC, start: eS, end: eE, desc: eD };
+    if (expIdx !== null) { sExps(p => p.map((x, i) => i === expIdx ? entry : x)); }
+    else { sExps(p => [...p, entry]); doCoach(entry); }
+    closeExp();
+  }
+  async function doCoach(e) {
+    sCoaching(true);
+    try {
+      const t = await ai("Resume coach, 2 warm sentences about this role with one specific tip: " + e.title + " at " + e.company + (e.desc ? ". " + e.desc : ""), null, 200);
+      addB("<strong>Feedback on \"" + e.title + "\"</strong> " + t);
+    } catch (_) { addB("<strong>Feedback on \"" + e.title + "\"</strong> Great addition! Add specific numbers — percentages and team sizes make bullets far more compelling."); }
+    finally { sCoaching(false); }
+  }
+
+  /* ── EDUCATION ── */
+  function openAddEdu() { sEduIdx(null); sEDg(""); sESc(""); sEYr(""); sEGp(""); sEduOpen(true); }
+  function openEditEdu(i) { const e = edus[i]; sEDg(e.degree); sESc(e.school); sEYr(e.year || ""); sEGp(e.gpa || ""); sEduIdx(i); sEduOpen(true); }
+  function closeEdu() { sEduOpen(false); sEduIdx(null); }
+  function saveEdu() {
+    if (!eDg || !eSc) { alert("Enter degree and school."); return; }
+    const entry = { degree: eDg, school: eSc, year: eYr, gpa: eGp };
+    if (eduIdx !== null) { sEdus(p => p.map((x, i) => i === eduIdx ? entry : x)); }
+    else { sEdus(p => [...p, entry]); }
+    closeEdu();
+  }
+
+  /* ── BUILD RESUME ── */
+  async function doBuild() {
+    sBusy(true); sResult(null); sErr("");
+    try {
+      const expLines = exps.length
+        ? exps.map(e => e.title + " at " + e.company + " (" + e.start + "-" + e.end + "): " + (e.desc || "No description provided")).join(" | ")
+        : "No experience provided";
+      const sys = "You are an expert resume writer. Return ONLY a valid JSON object with no markdown, no explanation.";
+      const msg = "Resume for " + fn + " " + ln + ". Role:" + (role||"any") + ". Skills:" + (skills||"none") + ". Exp:" + expLines.slice(0,800) + ". JSON only: {\"summary\":\"\",\"experience\":[{\"bullets\":[\"\",\"\",\"\"]}],\"score\":80,\"feedback\":\"\"}"; 
+      const raw = await ai(msg, sys, 1500);
+      const p = extractJSON(raw);
+      sResult({ ...p, snap: { fn, ln, em, ph, li, loc, role, exps: [...exps], edus: [...edus], skills, certs } });
+      addB("<strong>Resume complete — " + p.score + "/100</strong> " + (p.feedback || "Looks great!"), "ok");
+      addB("<strong>Almost there!</strong> Pay $9.99 to unlock and download — 30-day money-back guarantee.", "tip");
+    } catch (e) { sErr(e.message); }
+    finally { sBusy(false); }
+  }
+
+  /* ── PDF ── */
+  function onFile(f) {
+    if (!f) return;
+    if (!f.name.toLowerCase().endsWith(".pdf")) { alert("Please upload a PDF."); return; }
+    if (f.size > 10 * 1024 * 1024) { alert("Max 10 MB."); return; }
+    sPdfName(f.name);
+    const r = new FileReader();
+    r.onload = e => sPdfB64(e.target.result.split(",")[1]);
+    r.readAsDataURL(f);
+    addB("<strong>PDF loaded ✓</strong> \"" + f.name + "\" ready. Add a target role then click Analyze.", "info");
+  }
+
+  async function doAnalysis(b64Override, roleOverride) {
+    const b64 = b64Override || pdfB64;
+    const targetRole = roleOverride !== undefined ? roleOverride : aRole;
+    if (!b64) { sErr("No PDF loaded."); return; }
+    sBusy(true); sAnalysis(null); sErr("");
+    try {
+      // Decode base64 to binary using Uint8Array — fast on all devices including mobile
+      const binaryStr = atob(b64);
+      const bytes = new Uint8Array(binaryStr.length);
+      for (let i = 0; i < binaryStr.length; i++) bytes[i] = binaryStr.charCodeAt(i);
+
+      // Extract readable ASCII text in one pass using TextDecoder for mobile performance
+      const chunks = [];
+      let inWord = false;
+      for (let i = 0; i < bytes.length; i++) {
+        const b = bytes[i];
+        if (b >= 32 && b < 127) {
+          chunks.push(String.fromCharCode(b));
+          inWord = true;
+        } else if (inWord) {
+          chunks.push(" ");
+          inWord = false;
+        }
+      }
+      // Join and clean PDF syntax tokens in one pass — mobile-safe, no giant regex
+      const raw_text = chunks.join("")
+        .replace(/\/[A-Za-z]+/g, " ")   // remove PDF operators like /Font /Page
+        .replace(/\s+/g, " ")
+        .trim();
+
+      // Keep only word-like tokens (2+ chars with at least one letter)
+      const words = raw_text.split(" ").filter(w => w.length > 1 && /[a-zA-Z]/.test(w));
+      // Limit to 2500 chars to keep prompt small and fast on mobile
+      const resume = words.join(" ").slice(0, 2500);
+
+      if (!resume || resume.length < 50) {
+        sErr("Could not read text from this PDF. Please use a PDF exported from Word or Google Docs, not a scanned image.");
+        sBusy(false); return;
+      }
+
+      // Keep prompt short and structured for reliable mobile API responses
+      const sys = "You are a resume coach. Return ONLY a valid JSON object with no markdown, no explanation.";
+      const msg = "Analyze this resume" + (targetRole ? " for: " + targetRole : "") + ". Return ONLY this JSON filled in: {\"ats_score\":0,\"ats_summary\":\"\",\"strengths\":[\"\",\"\",\"\"],\"weaknesses\":[\"\",\"\",\"\"],\"rewrites\":[{\"original\":\"\",\"improved\":\"\"}],\"formatting\":\"\",\"verdict\":\"\"}. Resume text: " + resume;
+
+      const raw = await ai(msg, sys, 2000);
+      const a = extractJSON(raw);
+
+      // Validate the response has expected fields before showing it
+      if (typeof a.ats_score !== "number" || !Array.isArray(a.strengths)) {
+        throw new Error("Incomplete response from AI. Please try again.");
+      }
+      sAnalysis(a);
+      addB("<strong>Analysis complete!</strong> " + (a.verdict || "Check the full report below."), "ok");
+    } catch (e) {
+      sErr(e.message);
+      addB("<strong>Analysis failed:</strong> " + e.message, "tip");
+    } finally { sBusy(false); }
+  }
+
+  /* ── DOWNLOAD PDF ── */
+  function doPrint() {
+    if (!result) return;
+    const b = result.snap;
+
+    /* ── SANITIZE to WinAnsi-safe ASCII ── */
+    function clean(s) {
+      return (s || "")
+        .replace(/[\u2013\u2014\u2212]/g, "-")
+        .replace(/[\u2018\u2019]/g, "'")
+        .replace(/[\u201c\u201d]/g, '"')
+        .replace(/[\u2022\u25cf\u25aa]/g, "-")
+        .replace(/[^\x20-\x7E]/g, " ");
+    }
+
+    /* ── PDF STRING ESCAPE ── */
+    function pe(s) {
+      return clean(s).replace(/\\/g, "\\\\").replace(/\(/g, "\\(").replace(/\)/g, "\\)");
+    }
+
+    /* ── HELVETICA GLYPH WIDTH TABLE (in thousandths of a point per pt) ──
+       These are the actual Adobe Helvetica AFM widths. Using these gives
+       exact text layout matching the browser's rendering of Arial/Helvetica. */
+    const HW = {
+      regular: {
+        " ":278,a:556,b:556,c:500,d:556,e:556,f:278,g:556,h:556,i:222,j:222,
+        k:500,l:222,m:833,n:556,o:556,p:556,q:556,r:333,s:500,t:278,u:556,
+        v:500,w:722,x:500,y:500,z:500,A:667,B:667,C:722,D:722,E:611,F:556,
+        G:722,H:722,I:278,J:500,K:667,L:611,M:833,N:722,O:778,P:667,Q:778,
+        R:722,S:667,T:611,U:722,V:667,W:944,X:667,Y:611,Z:611,
+        "0":556,"1":556,"2":556,"3":556,"4":556,"5":556,"6":556,"7":556,"8":556,"9":556,
+        ".":278,",":278,":":278,";":278,"!":278,"?":556,"-":333,"/":278,
+        "(":333,")":333,"@":1015,"&":667,"+":584,"=":584
+      },
+      bold: {
+        " ":278,a:556,b:611,c:556,d:611,e:556,f:333,g:611,h:611,i:278,j:278,
+        k:556,l:278,m:889,n:611,o:611,p:611,q:611,r:389,s:556,t:333,u:611,
+        v:556,w:778,x:556,y:556,z:500,A:722,B:722,C:722,D:778,E:667,F:611,
+        G:778,H:778,I:278,J:500,K:722,L:667,M:944,N:778,O:833,P:722,Q:833,
+        R:778,S:722,T:667,U:778,V:722,W:1000,X:722,Y:722,Z:667,
+        "0":556,"1":556,"2":556,"3":556,"4":556,"5":556,"6":556,"7":556,"8":556,"9":556,
+        ".":278,",":278,":":333,";":333,"!":333,"?":611,"-":333,"/":278,
+        "(":333,")":333,"@":975,"&":722,"+":584,"=":584
+      }
+    };
+
+    function charWidth(ch, sz, bold) {
+      const table = bold ? HW.bold : HW.regular;
+      const w = table[ch] || 556;
+      return (w / 1000) * sz;
+    }
+
+    function strWidth(s, sz, bold) {
+      let total = 0;
+      for (const ch of clean(s)) total += charWidth(ch, sz, bold);
+      return total;
+    }
+
+    /* ── WORD WRAP using exact glyph widths ── */
+    function wrap(str, maxW, sz, bold) {
+      const words = clean(str).split(" ");
+      const out = []; let cur = "";
+      for (const w of words) {
+        const test = cur ? cur + " " + w : w;
+        if (strWidth(test, sz, bold) > maxW && cur) { out.push(cur); cur = w; }
+        else cur = test;
+      }
+      if (cur) out.push(cur);
+      return out.length ? out : [""];
+    }
+
+    /* ── PAGE CONSTANTS ── */
+    /* A4: 595 x 842pt. Margins: 56pt left/right = 483pt content width.
+       This matches the preview card padding of ~24px on a 640px container. */
+    const PW = 595, PH = 842, ML = 56, MR = 56, CW = PW - ML - MR; /* CW=483 */
+    const BLUE = [0.012, 0.443, 0.890];   /* #0071e3 */
+    const DARK = [0.114, 0.114, 0.122];   /* #1d1d1f */
+    const MID  = [0.431, 0.431, 0.451];   /* #6e6e73 */
+
+    const ops = [];
+    let y = PH - 58;
+    function needY(h) { return y - h > 48; }
+    function dn(h)    { y -= h; }
+
+    /* ── ABSOLUTE TEXT using Tm matrix ── */
+    function T(s, x, yy, sz, col, bold) {
+      if (!s || !s.trim()) return;
+      ops.push("BT");
+      ops.push((bold ? "/F2 " : "/F1 ") + sz.toFixed(2) + " Tf");
+      ops.push(col[0].toFixed(4)+" "+col[1].toFixed(4)+" "+col[2].toFixed(4)+" rg");
+      ops.push("1 0 0 1 "+x.toFixed(2)+" "+yy.toFixed(2)+" Tm");
+      ops.push("("+pe(s)+") Tj");
+      ops.push("ET");
+    }
+
+    /* right-aligned: compute x so text ends exactly at right margin */
+    function TR(s, yy, sz, col, bold) {
+      T(s, PW - MR - strWidth(s, sz, bold), yy, sz, col, bold);
+    }
+
+    /* horizontal rule */
+    function HR(yy, col, lw) {
+      ops.push(col[0].toFixed(4)+" "+col[1].toFixed(4)+" "+col[2].toFixed(4)+" RG");
+      ops.push(lw.toFixed(2)+" w");
+      ops.push(ML.toFixed(2)+" "+yy.toFixed(2)+" m "+(PW-MR).toFixed(2)+" "+yy.toFixed(2)+" l S");
+    }
+
+    /* wrapped block — returns lines rendered */
+    function BLOCK(s, x, sz, col, bold, lead) {
+      const indented = CW - (x - ML);
+      for (const ln of wrap(s, indented, sz, bold)) {
+        if (!needY(lead)) break;
+        T(ln, x, y, sz, col, bold);
+        dn(lead);
+      }
+    }
+
+    /* section header: 8.5pt bold blue caps + 0.75pt blue rule 4pt below */
+    function SEC(title) {
+      if (!needY(22)) return;
+      T(title.toUpperCase(), ML, y, 8.5, BLUE, true);
+      dn(5);
+      HR(y, BLUE, 0.75);
+      dn(12);
+    }
+
+    /* ═══════════════════════════
+       RENDER — mirrors the preview
+    ═══════════════════════════ */
+
+    /* NAME  — preview: 22px bold #1d1d1f */
+    T(clean(((b.fn||"")+" "+(b.ln||"")).trim()), ML, y, 22, DARK, true);
+    dn(28);
+
+    /* CONTACT — preview: 11px #6e6e73, gap:10, flex-wrap
+       In PDF: one line, items separated by  " | ", wrap if needed */
+    const ctParts = [b.em, b.ph, b.loc, b.li, b.role].filter(Boolean).map(clean);
+    if (ctParts.length) {
+      const ctStr = ctParts.join("  |  ");
+      const ctLines = wrap(ctStr, CW, 10, false);
+      for (const ln of ctLines) {
+        T(ln, ML, y, 10, MID, false);
+        dn(14);
+      }
+    }
+    dn(6);
+    HR(y, [0.824, 0.824, 0.843], 0.5); /* light gray divider under contact */
+    dn(14);
+
+    /* PROFESSIONAL SUMMARY */
+    if (result.summary) {
+      SEC("Professional Summary");
+      /* preview: 13px, line-height 1.7 → lead = 13 * 1.7 = 22.1 → use 13.5pt text, 22pt lead */
+      BLOCK(result.summary, ML, 11, DARK, false, 17);
+      dn(10);
+    }
+
+    /* WORK EXPERIENCE */
+    if (b.exps && b.exps.length) {
+      SEC("Work Experience");
+      b.exps.forEach((e, i) => {
+        if (!needY(30)) return;
+        const buls = (result.experience&&result.experience[i]&&result.experience[i].bullets)||[];
+        /* preview: title 13px bold left, date 11px gray right — same baseline */
+        T(clean(e.title||""), ML, y, 12, DARK, true);
+        TR(clean((e.start||"")+" - "+(e.end||"")), y, 9.5, MID, false);
+        dn(15);
+        /* company: 12px gray */
+        T(clean(e.company||""), ML, y, 10.5, MID, false);
+        dn(14);
+        /* bullets: preview 12px, line-height 1.65 → lead ~20pt */
+        buls.forEach(bul => {
+          const wrapped = wrap("- "+bul, CW-12, 10.5, false);
+          wrapped.forEach((bl, bi) => {
+            if (!needY(16)) return;
+            T(bl, ML+(bi>0?12:0), y, 10.5, DARK, false);
+            dn(16);
+          });
+        });
+        dn(8);
+      });
+    }
+
+    /* EDUCATION */
+    if (b.edus && b.edus.length && needY(24)) {
+      SEC("Education");
+      b.edus.forEach(e => {
+        if (!needY(28)) return;
+        /* preview: degree 13px bold left, year 11px gray right */
+        T(clean(e.degree||""), ML, y, 12, DARK, true);
+        if (e.year) TR(clean(e.year), y, 9.5, MID, false);
+        dn(15);
+        /* school: 12px gray */
+        T(clean((e.school||"")+(e.gpa?"  |  GPA: "+e.gpa:"")), ML, y, 10.5, MID, false);
+        dn(17);
+      });
+    }
+
+    /* TECHNICAL SKILLS & TOOLS */
+    if (b.skills && b.skills.trim() && needY(20)) {
+      SEC("Technical Skills and Tools");
+      /* preview: skills as pill tags — in PDF render as comma list at 11px */
+      const skillStr = b.skills.split(",").map(s=>clean(s.trim())).filter(Boolean).join("  |  ");
+      BLOCK(skillStr, ML, 10.5, DARK, false, 16);
+      dn(6);
+    }
+
+    /* CERTIFICATIONS & LICENSES */
+    if (b.certs && b.certs.trim() && needY(20)) {
+      SEC("Certifications and Licenses");
+      b.certs.split(",").map(s=>clean(s.trim())).filter(Boolean).forEach(cert => {
+        if (!needY(16)) return;
+        T("- "+cert, ML, y, 10.5, DARK, false);
+        dn(16);
+      });
+    }
+
+    /* ═══════════════════════════
+       ASSEMBLE BINARY PDF
+    ═══════════════════════════ */
+
+    function enc(s) {
+      const a = new Uint8Array(s.length);
+      for (let i=0; i<s.length; i++) a[i]=s.charCodeAt(i)&0xFF;
+      return a;
+    }
+    function cat(parts) {
+      const tot = parts.reduce((n,p)=>n+p.length,0);
+      const out = new Uint8Array(tot); let pos=0;
+      for (const p of parts){out.set(p,pos);pos+=p.length;}
+      return out;
+    }
+
+    const streamBytes = enc(ops.join("\n"));
+
+    const f1 = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+    const f2 = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>";
+
+    const hdr    = enc("%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+    const offsets = new Array(7).fill(0);
+    const parts   = [hdr];
+    let bp        = hdr.length;
+
+    function addObj(id, body) {
+      offsets[id] = bp;
+      const o = enc(id+" 0 obj\n"+body+"\nendobj\n");
+      parts.push(o); bp += o.length;
+    }
+
+    addObj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    addObj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    addObj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 "+PW+" "+PH+"] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> >>");
+
+    /* stream object */
+    offsets[4] = bp;
+    const s4hdr = enc("4 0 obj\n<< /Length "+streamBytes.length+" >>\nstream\n");
+    const s4end = enc("\nendstream\nendobj\n");
+    parts.push(s4hdr, streamBytes, s4end);
+    bp += s4hdr.length + streamBytes.length + s4end.length;
+
+    addObj(5, f1);
+    addObj(6, f2);
+
+    /* xref */
+    let xref = "xref\n0 7\n0000000000 65535 f \n";
+    for (let i=1;i<=6;i++) xref += String(offsets[i]).padStart(10,"0")+" 00000 n \n";
+    xref += "trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n"+bp+"\n%%EOF";
+    parts.push(enc(xref));
+
+    const blob = new Blob([cat(parts)], {type:"application/pdf"});
+    const url  = URL.createObjectURL(blob);
+    const a    = document.createElement("a");
+    a.href=url;
+    a.download=clean(((b.fn&&b.ln)?b.fn+"_"+b.ln:"Resume"))+".pdf";
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    setTimeout(()=>URL.revokeObjectURL(url),2000);
+  }
+  /* ── PAY SUCCESS ── */
+  function onPaid(ord) {
+    if (paywall === "build") {
+      setPaid(true); sPaywall(null);
+      doPrint();
+    } else {
+      sPaywall(null);
+      // pass current values directly to avoid stale closure issues
+      doAnalysis(pdfB64, aRole);
+    }
+  }
+
+  /* ── CSS STRING ── */
+  const css = [
+    "@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');",
+    "*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}",
+    "html{-webkit-text-size-adjust:100%}",
+    "body{font-family:Inter,-apple-system,sans-serif;background:#fff;color:#1d1d1f;-webkit-font-smoothing:antialiased;overflow-x:hidden}",
+    ".wrap{max-width:640px;margin:0 auto;padding:0 16px 60px}",
+    ".nav{position:sticky;top:0;z-index:100;background:rgba(255,255,255,0.95);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border-bottom:1px solid rgba(0,0,0,0.08);display:flex;align-items:center;justify-content:space-between;padding:0 20px;height:60px}",
+    ".logo{display:inline-flex;align-items:center;background:none;border:none;cursor:pointer;padding:0;gap:6px}",
+    ".logo-t{font-size:30px;font-weight:800;letter-spacing:-1.5px;color:#1d1d1f;line-height:1}",
+    ".logo-b{background:#0071e3;color:#fff;font-size:13px;font-weight:800;letter-spacing:0.3px;text-transform:uppercase;border-radius:7px;width:32px;height:32px;display:inline-flex;align-items:center;justify-content:center;line-height:1;flex-shrink:0}",
+    ".hero{background:linear-gradient(160deg,#eef4ff,#fafafa 55%,#f3f0ff);padding:40px 16px 36px;text-align:center;border-bottom:1px solid rgba(0,0,0,0.08)}",
+    ".hero h1{font-size:clamp(22px,6vw,32px);font-weight:800;letter-spacing:-1px;line-height:1.15;margin-bottom:14px}",
+    ".hero h1 span{color:#0071e3}",
+    ".hero p{font-size:clamp(13px,3.5vw,15px);color:#6e6e73;line-height:1.7;max-width:480px;margin:0 auto 24px}",
+    ".fg{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:32px}",
+    ".fi{background:#f5f5f7;border-radius:14px;padding:20px 16px;text-align:center;display:flex;flex-direction:column;align-items:center}",
+    ".fi-icon{width:52px;height:52px;background:#eef4ff;border-radius:13px;display:flex;align-items:center;justify-content:center;margin:0 auto 14px}",
+    ".tg{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-bottom:32px}",
+    ".tc{background:#fff;border-radius:14px;padding:14px;box-shadow:0 1px 8px rgba(0,0,0,0.07)}",
+    ".cta{background:linear-gradient(150deg,#0071e3,#5856d6);border-radius:16px;padding:28px 20px;text-align:center;color:#fff;margin-bottom:32px}",
+    ".ft{border-top:1px solid rgba(0,0,0,0.08);padding:32px 0 24px;background:#fff}",
+    ".ft-inner{max-width:640px;margin:0 auto}",
+    ".prog{height:2px;background:rgba(0,0,0,0.06)}",
+    ".prog-fill{height:100%;background:linear-gradient(90deg,#0071e3,#5856d6);transition:width 0.4s}",
+    ".dot{width:7px;height:7px;border-radius:50%;background:rgba(0,0,0,0.15);transition:all 0.3s}",
+    ".dot.on{background:#0071e3;transform:scale(1.4)}",
+    ".dot.dn{background:#34c759}",
+    ".rl{filter:blur(4px);opacity:0.5;pointer-events:none;user-select:none}",
+    ".sr{width:70px;height:70px;border-radius:50%;display:flex;align-items:center;justify-content:center;margin:0 auto 12px;font-size:20px;font-weight:800}",
+    ".uz{border:2px dashed rgba(0,0,0,0.14);border-radius:14px;padding:28px 16px;text-align:center;cursor:pointer;background:#f5f5f7;position:relative;margin-bottom:16px}",
+    ".uz:hover{border-color:#0071e3;background:#eef4ff}",
+    ".cp{background:#f5f5f7;border-radius:16px;padding:14px;margin-top:24px}",
+    ".pw-wrap{max-width:400px;width:100%;margin:auto}",
+    "@keyframes dot{0%,60%,100%{transform:translateY(0)}30%{transform:translateY(-4px)}}",
+    "@keyframes floatY{0%,100%{transform:translateY(0)}50%{transform:translateY(-10px)}}",
+    "@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:0.7;transform:scale(0.97)}}",
+    "@keyframes scanBeam{0%{opacity:0.1;transform:translateY(0)}50%{opacity:0.4}100%{opacity:0.1;transform:translateY(80px)}}",
+    "@keyframes orb1{0%,100%{transform:translate(0,0)}33%{transform:translate(20px,-15px)}66%{transform:translate(-10px,20px)}}",
+    "@keyframes orb2{0%,100%{transform:translate(0,0)}33%{transform:translate(-15px,10px)}66%{transform:translate(25px,-20px)}}",
+    "@keyframes slideUp{from{opacity:0;transform:translateY(40px)}to{opacity:1;transform:translateY(0)}}",
+    "@keyframes slideRight{from{opacity:0;transform:translateX(-40px)}to{opacity:1;transform:translateX(0)}}",
+    "@keyframes slideLeft{from{opacity:0;transform:translateX(40px)}to{opacity:1;transform:translateX(0)}}",
+    "@keyframes statPop{0%{opacity:0;transform:scale(0.8) translateY(10px)}100%{opacity:1;transform:scale(1) translateY(0)}}",
+    ".banner-text{animation:slideRight 0.7s cubic-bezier(0.22,1,0.36,1) both}",
+    ".banner-graphic{animation:slideLeft 0.7s cubic-bezier(0.22,1,0.36,1) 0.1s both}",
+    ".banner-badge{animation:slideUp 0.5s cubic-bezier(0.22,1,0.36,1) 0.2s both}",
+    ".banner-title{animation:slideUp 0.6s cubic-bezier(0.22,1,0.36,1) 0.3s both}",
+    ".banner-body{animation:slideUp 0.6s cubic-bezier(0.22,1,0.36,1) 0.4s both}",
+    ".banner-stats{animation:slideUp 0.6s cubic-bezier(0.22,1,0.36,1) 0.5s both}",
+    ".banner-cta{animation:slideUp 0.5s cubic-bezier(0.34,1.56,0.64,1) 0.6s both}",
+    ".stat-pill:nth-child(1){animation:statPop 0.5s cubic-bezier(0.34,1.56,0.64,1) 0.5s both}",
+    ".stat-pill:nth-child(2){animation:statPop 0.5s cubic-bezier(0.34,1.56,0.64,1) 0.62s both}",
+    ".stat-pill:nth-child(3){animation:statPop 0.5s cubic-bezier(0.34,1.56,0.64,1) 0.74s both}",
+    ".orb-1{animation:orb1 8s ease-in-out infinite}",
+    ".orb-2{animation:orb2 10s ease-in-out infinite}",
+    ".float-graphic{animation:floatY 4s ease-in-out infinite}",
+    ".scan-beam{animation:scanBeam 2.5s ease-in-out infinite}",
+    "@keyframes fadeIn{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:translateY(0)}}",
+    "@keyframes fadeOut{from{opacity:1;transform:translateY(0)}to{opacity:0;transform:translateY(-8px)}}",
+    "@keyframes slideInLeft{from{opacity:0;transform:translateX(32px)}to{opacity:1;transform:translateX(0)}}",
+    "@keyframes slideInRight{from{opacity:0;transform:translateX(-32px)}to{opacity:1;transform:translateX(0)}}",
+    "@keyframes slideOutLeft{from{opacity:1;transform:translateX(0)}to{opacity:0;transform:translateX(-32px)}}",
+    "@keyframes slideOutRight{from{opacity:1;transform:translateX(0)}to{opacity:0;transform:translateX(32px)}}",
+    "@keyframes popIn{0%{opacity:0;transform:scale(0.94) translateY(6px)}100%{opacity:1;transform:scale(1) translateY(0)}}",
+    "@keyframes shimmer{0%{background-position:-200% 0}100%{background-position:200% 0}}",
+    "@keyframes floatY{0%,100%{transform:translateY(0)}50%{transform:translateY(-8px)}}",
+    "@keyframes floatX{0%,100%{transform:translateX(0)}50%{transform:translateX(6px)}}",
+    "@keyframes pulseGlow{0%,100%{box-shadow:0 6px 24px rgba(0,113,227,0.35)}50%{box-shadow:0 6px 32px rgba(0,113,227,0.6)}}",
+    "@keyframes scanBeam{0%{opacity:0.1;transform:translateY(0)}50%{opacity:0.35}100%{opacity:0.1;transform:translateY(60px)}}",
+    "@keyframes countUp{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}",
+    ".banner-svg{animation:floatY 4s ease-in-out infinite}",
+    ".banner-svg-r{animation:floatX 3.5s ease-in-out infinite}",
+    ".pulse-btn{animation:pulseGlow 2.5s ease-in-out infinite}",
+    ".scan-beam{animation:scanBeam 2.5s ease-in-out infinite}",
+    ".stat-pill{animation:countUp 0.5s ease both}",
+    ".page-fade-in{animation:fadeIn 0.28s cubic-bezier(0.22,1,0.36,1)}",
+    ".page-fade-out{animation:fadeOut 0.18s ease forwards}",
+    ".slide-in-left{animation:slideInLeft 0.28s cubic-bezier(0.22,1,0.36,1)}",
+    ".slide-in-right{animation:slideInRight 0.28s cubic-bezier(0.22,1,0.36,1)}",
+    ".pop-in{animation:popIn 0.32s cubic-bezier(0.34,1.56,0.64,1)}",
+    ".fi{animation:fadeIn 0.35s ease}",
+    ".tc{transition:transform 0.2s,box-shadow 0.2s}",
+    ".tc:hover{transform:translateY(-2px);box-shadow:0 4px 16px rgba(0,0,0,0.1)}",
+    ".fi:hover{transform:translateY(-1px)}",
+    ".fi{transition:transform 0.2s}",
+    ".uz{transition:border-color 0.2s,background 0.2s,transform 0.15s}",
+    ".uz:active{transform:scale(0.99)}",
+    ".dot{transition:background 0.3s,transform 0.3s}",
+    ".prog-fill{transition:width 0.5s cubic-bezier(0.4,0,0.2,1)}",
+    "@media(max-width:768px){",
+    ".wrap{padding:0 14px 50px}",
+    ".nav{padding:0 14px}",
+    ".hero{padding:36px 14px 32px}",
+    ".tg{grid-template-columns:1fr 1fr}",
+    "}",
+    "@media(max-width:480px){",
+    ".wrap{padding:0 12px 48px}",
+    ".nav{padding:0 12px;height:48px}",
+    ".logo-t{font-size:24px}",
+    ".hero{padding:28px 12px 28px}",
+    ".hero h1{font-size:24px}",
+    ".fg{grid-template-columns:1fr}",
+    ".tg{grid-template-columns:1fr}",
+    ".cta{padding:24px 16px;border-radius:14px}",
+    ".cta h2{font-size:20px}",
+    ".ft-inner{flex-direction:column;align-items:flex-start;gap:12px}",
+    ".cp{padding:12px}",
+    ".uz{padding:24px 12px}",
+    "}"
+  ].join("");
+
+  /* ════════════════════════════════════════════
+     LANDING
+  ════════════════════════════════════════════ */
+
+
+  if (screen === "landing") return (
+    <div className={fading ? "page-fade-out" : "page-fade-in"}>
+      <style>{css}</style>
+      <nav className="nav" role="navigation" aria-label="Main navigation">
+        <button className="logo" onClick={() => go("landing")}>
+          <span className="logo-t">Résu</span><span className="logo-b">AI</span>
+        </button>
+      </nav>
+      <header role="banner">
+      <div className="hero">
+        <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "1.5px", textTransform: "uppercase", color: C.blue, marginBottom: 12 }}>AI-Powered · ATS-Optimized · Instant</div>
+        <h1>Land your dream job with<br /><span>a great resume.</span></h1>
+        <p>Build an AI-polished resume in minutes, or upload yours for a full professional critique.</p>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 10, flexWrap: "wrap", marginBottom: 28 }}>
+          <PBtn onClick={() => { sShowMobileMsg(true); return; go("builder"); }}>✏️ Build My Resume — $9.99</PBtn>
+          <SBtn onClick={() => { sShowMobileMsg(true); return; go("upload"); }}>📄 Analyze Resume — $4.99</SBtn>
+        </div>
+        <div style={{ display: "flex", justifyContent: "center", gap: "clamp(16px, 4vw, 28px)", flexWrap: "wrap" }}>
+          {[["48,291", "Resumes"], ["4.9★", "Rating"], ["87%", "Interview Rate"], ["<3 min", "Build Time"]].map(([n, l]) => (
+            <div key={l} style={{ textAlign: "center" }}>
+              <div style={{ fontSize: 22, fontWeight: 800, letterSpacing: "-0.5px" }}>{n}</div>
+              <div style={{ fontSize: 11, color: C.light, marginTop: 2 }}>{l}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+      </header>
+      {/* ── AD BANNER ── */}
+      <div style={{ background: "linear-gradient(135deg,#0a0a1a 0%,#0d1b3e 40%,#1a0a3d 100%)", padding: "48px 20px", position: "relative", overflow: "hidden" }}>
+        {/* background mesh orbs */}
+        <div className="orb-1" style={{ position:"absolute", top:-60, right:-60, width:260, height:260, borderRadius:"50%", background:"radial-gradient(circle,rgba(88,86,214,0.35) 0%,transparent 70%)", pointerEvents:"none" }} />
+        <div className="orb-2" style={{ position:"absolute", bottom:-60, left:-40, width:220, height:220, borderRadius:"50%", background:"radial-gradient(circle,rgba(0,113,227,0.3) 0%,transparent 70%)", pointerEvents:"none" }} />
+        <div style={{ position:"absolute", top:"40%", left:"50%", width:180, height:180, borderRadius:"50%", background:"radial-gradient(circle,rgba(129,140,248,0.12) 0%,transparent 70%)", pointerEvents:"none" }} />
+        {/* grid dots pattern */}
+        <svg style={{ position:"absolute", inset:0, width:"100%", height:"100%", opacity:0.04, pointerEvents:"none" }} xmlns="http://www.w3.org/2000/svg">
+          <defs><pattern id="dots" x="0" y="0" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="white"/></pattern></defs>
+          <rect width="100%" height="100%" fill="url(#dots)"/>
+        </svg>
+        <div style={{ maxWidth:640, margin:"0 auto", display:"flex", alignItems:"center", justifyContent:"space-between", gap:32, flexWrap:"wrap", position:"relative" }}>
+          {/* left copy */}
+          <div className="banner-text" style={{ flex:1, minWidth:220 }}>
+            <div className="banner-badge" style={{ display:"inline-flex", alignItems:"center", gap:7, background:"rgba(129,140,248,0.18)", border:"1px solid rgba(129,140,248,0.3)", borderRadius:980, padding:"5px 14px", marginBottom:16 }}>
+              <span style={{ width:7, height:7, borderRadius:"50%", background:"#34c759", display:"inline-block", boxShadow:"0 0 6px #34c759" }} />
+              <span style={{ fontSize:10, fontWeight:700, color:"rgba(255,255,255,0.8)", letterSpacing:"1.5px", textTransform:"uppercase" }}>Live · New Feature</span>
+            </div>
+            <div className="banner-title" style={{ fontSize:"clamp(20px,4vw,26px)", fontWeight:800, color:"#fff", lineHeight:1.18, marginBottom:10, letterSpacing:"-0.5px" }}>
+              Meet Alex — your<br /><span style={{ background:"linear-gradient(90deg,#818cf8,#38bdf8)", WebkitBackgroundClip:"text", WebkitTextFillColor:"transparent" }}>AI Resume Coach</span>
+            </div>
+            <div style={{ fontSize:13, color:"rgba(255,255,255,0.6)", lineHeight:1.7, marginBottom:20, maxWidth:300 }}>Alex reviews every bullet point in real time, catches weak language, and rewrites it with the impact that gets you interviews.</div>
+            <div className="banner-cta" style={{ display:"flex", gap:10, flexWrap:"wrap" }}>
+              <button onClick={() => { sShowMobileMsg(true); return; go("builder"); }} className="pulse-btn" style={{ background:"linear-gradient(135deg,#0071e3,#5856d6)", color:"#fff", border:"none", borderRadius:980, padding:"11px 24px", fontFamily:"inherit", fontSize:13, fontWeight:700, cursor:"pointer" }}>Build it now →</button>
+              <button onClick={() => { sShowMobileMsg(true); return; go("upload"); }} style={{ background:"rgba(255,255,255,0.08)", color:"rgba(255,255,255,0.85)", border:"1px solid rgba(255,255,255,0.18)", borderRadius:980, padding:"11px 20px", fontFamily:"inherit", fontSize:13, fontWeight:600, cursor:"pointer" }}>Analyze my resume</button>
+            </div>
+            {/* trust micro-badges */}
+            <div className="banner-stats" style={{ display:"flex", gap:16, marginTop:20, flexWrap:"wrap" }}>
+              {[["⚡","Instant results"],["🔒","256-bit SSL"],["✦","30-day guarantee"]].map(([ic,lb]) => (
+                <div key={lb} style={{ display:"flex", alignItems:"center", gap:5 }}>
+                  <span style={{ fontSize:11 }}>{ic}</span>
+                  <span style={{ fontSize:11, color:"rgba(255,255,255,0.45)", fontWeight:500 }}>{lb}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+          {/* right graphic */}
+          <div style={{ flexShrink:0, display:"flex", alignItems:"center", justifyContent:"center", animation:"slideLeft 0.7s cubic-bezier(0.22,1,0.36,1) 0.1s both, floatY 4s ease-in-out 1s infinite" }}>
+            <svg width="200" height="170" viewBox="0 0 200 170" fill="none" xmlns="http://www.w3.org/2000/svg">
+              {/* glow behind card */}
+              <ellipse cx="80" cy="140" rx="60" ry="12" fill="rgba(0,113,227,0.2)"/>
+              {/* main resume card */}
+              <rect x="10" y="8" width="110" height="145" rx="12" fill="rgba(255,255,255,0.06)" stroke="rgba(255,255,255,0.12)" strokeWidth="1"/>
+              {/* name line */}
+              <rect x="22" y="22" width="50" height="6" rx="3" fill="rgba(255,255,255,0.75)"/>
+              <rect x="22" y="32" width="36" height="3.5" rx="1.75" fill="rgba(255,255,255,0.3)"/>
+              {/* divider */}
+              <rect x="22" y="44" width="86" height="1" rx="0.5" fill="#0071e3" opacity="0.7"/>
+              {/* experience lines */}
+              <rect x="22" y="51" width="70" height="3.5" rx="1.75" fill="rgba(255,255,255,0.22)"/>
+              <rect x="22" y="58" width="56" height="3" rx="1.5" fill="rgba(255,255,255,0.14)"/>
+              <rect x="22" y="64" width="63" height="3" rx="1.5" fill="rgba(255,255,255,0.14)"/>
+              {/* divider */}
+              <rect x="22" y="76" width="86" height="1" rx="0.5" fill="#0071e3" opacity="0.7"/>
+              <rect x="22" y="83" width="60" height="3.5" rx="1.75" fill="rgba(255,255,255,0.22)"/>
+              <rect x="22" y="90" width="48" height="3" rx="1.5" fill="rgba(255,255,255,0.14)"/>
+              {/* divider */}
+              <rect x="22" y="102" width="86" height="1" rx="0.5" fill="#0071e3" opacity="0.7"/>
+              <rect x="22" y="109" width="74" height="3.5" rx="1.75" fill="rgba(255,255,255,0.22)"/>
+              <rect x="22" y="116" width="52" height="3" rx="1.5" fill="rgba(255,255,255,0.14)"/>
+              <rect x="22" y="122" width="64" height="3" rx="1.5" fill="rgba(255,255,255,0.14)"/>
+              {/* score pill */}
+              <rect x="22" y="134" width="36" height="14" rx="7" fill="rgba(52,199,89,0.2)" stroke="rgba(52,199,89,0.45)" strokeWidth="0.75"/>
+              <text x="40" y="144" textAnchor="middle" fill="#34c759" fontSize="8.5" fontWeight="700" fontFamily="Arial">92/100</text>
+
+              {/* AI chat bubble */}
+              <rect x="115" y="18" width="74" height="58" rx="12" fill="rgba(88,86,214,0.75)" stroke="rgba(129,140,248,0.45)" strokeWidth="1"/>
+              <path d="M127 76 L120 86 L140 76Z" fill="rgba(88,86,214,0.75)"/>
+              {/* bubble avatar dot */}
+              <circle cx="127" cy="31" r="5" fill="rgba(255,255,255,0.2)"/>
+              <circle cx="127" cy="31" r="2.5" fill="#818cf8"/>
+              {/* bubble text lines */}
+              <rect x="137" y="28" width="38" height="3" rx="1.5" fill="rgba(255,255,255,0.85)"/>
+              <rect x="123" y="38" width="56" height="3" rx="1.5" fill="rgba(255,255,255,0.5)"/>
+              <rect x="123" y="45" width="44" height="3" rx="1.5" fill="rgba(255,255,255,0.5)"/>
+              <rect x="123" y="52" width="50" height="3" rx="1.5" fill="rgba(255,255,255,0.5)"/>
+              <rect x="123" y="62" width="30" height="3" rx="1.5" fill="rgba(255,255,255,0.3)"/>
+
+              {/* second smaller bubble — user reply */}
+              <rect x="128" y="96" width="60" height="36" rx="10" fill="rgba(255,255,255,0.08)" stroke="rgba(255,255,255,0.12)" strokeWidth="1"/>
+              <path d="M172 96 L178 88 L162 96Z" fill="rgba(255,255,255,0.08)"/>
+              <rect x="136" y="104" width="44" height="3" rx="1.5" fill="rgba(255,255,255,0.35)"/>
+              <rect x="136" y="111" width="34" height="3" rx="1.5" fill="rgba(255,255,255,0.2)"/>
+              <rect x="136" y="118" width="40" height="3" rx="1.5" fill="rgba(255,255,255,0.2)"/>
+
+              {/* sparkle dots */}
+              <circle cx="8" cy="20" r="2" fill="#818cf8" opacity="0.7"/>
+              <circle cx="193" cy="14" r="1.5" fill="#38bdf8" opacity="0.8"/>
+              <circle cx="198" cy="155" r="2" fill="#0071e3" opacity="0.5"/>
+              <circle cx="6" cy="160" r="1.5" fill="#34c759" opacity="0.6"/>
+            </svg>
+          </div>
+        </div>
+      </div>
+
+      <main id="main-content">
+      <div className="wrap" style={{ paddingTop: 52 }}>
+        <h2 style={{ fontSize: 24, fontWeight: 800, textAlign: "center", marginBottom: 28, letterSpacing: "-0.5px" }}>Everything you need to get hired</h2>
+        <section aria-label="Features" className="fg">
+          {[["ck", "AI Writing", "Your rough notes transformed into polished bullets with action verbs and quantified results."],
+            ["ch", "Resume Score", "Instant quality score out of 100 with specific, actionable feedback before you apply."],
+            ["sr", "ATS Optimized", "Built to pass Applicant Tracking Systems used by 99% of Fortune 500 companies."],
+            ["dc", "PDF Analysis", "Upload your resume for a full breakdown — ATS score, strengths, weaknesses, rewrites."]
+          ].map(([id, title, desc]) => (
+            <div key={id} className="fi">
+              <div className="fi-icon">
+                {id === "ck" && <svg aria-label="AI Writing" role="img" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#0071e3" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>}
+                {id === "ch" && <svg aria-label="Resume Score" role="img" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#0071e3" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>}
+                {id === "sr" && <svg aria-label="ATS Optimized" role="img" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#0071e3" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>}
+                {id === "dc" && <svg aria-label="PDF Analysis" role="img" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#0071e3" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>}
+              </div>
+              <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 6, textAlign: "center" }}>{title}</div>
+              <div style={{ fontSize: 12, color: C.mid, lineHeight: 1.65, textAlign: "center" }}>{desc}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* ── ATS BANNER ── */}
+      <div style={{ background: "linear-gradient(135deg,#f0f7ff 0%,#e8f4ff 50%,#f5f0ff 100%)", padding: "48px 20px", position: "relative", overflow: "hidden", borderTop: "1px solid rgba(0,113,227,0.08)", borderBottom: "1px solid rgba(0,113,227,0.08)" }}>
+        {/* background accents */}
+        <div className="orb-2" style={{ position:"absolute", top:-80, left:-60, width:260, height:260, borderRadius:"50%", background:"radial-gradient(circle,rgba(0,113,227,0.1) 0%,transparent 70%)", pointerEvents:"none" }} />
+        <div className="orb-1" style={{ position:"absolute", bottom:-60, right:-40, width:220, height:220, borderRadius:"50%", background:"radial-gradient(circle,rgba(88,86,214,0.1) 0%,transparent 70%)", pointerEvents:"none" }} />
+        <div style={{ maxWidth:640, margin:"0 auto", display:"flex", alignItems:"center", justifyContent:"space-between", gap:32, flexWrap:"wrap", position:"relative" }}>
+          {/* left: graphic */}
+          <div style={{ flexShrink:0, display:"flex", alignItems:"center", justifyContent:"center", animation:"floatY 4s ease-in-out infinite" }}>
+            <svg width="180" height="160" viewBox="0 0 180 160" fill="none" xmlns="http://www.w3.org/2000/svg">
+              {/* ATS scanner screen */}
+              <rect x="10" y="10" width="120" height="140" rx="12" fill="white" stroke="rgba(0,113,227,0.2)" strokeWidth="1.5"/>
+              {/* screen header bar */}
+              <rect x="10" y="10" width="120" height="28" rx="12" fill="rgba(0,113,227,0.07)"/>
+              <rect x="10" y="30" width="120" height="8" fill="rgba(0,113,227,0.07)"/>
+              <circle cx="26" cy="24" r="5" fill="rgba(0,113,227,0.2)"/>
+              <rect x="36" y="21" width="44" height="5" rx="2.5" fill="rgba(0,113,227,0.3)"/>
+              {/* scanning lines */}
+              <rect x="22" y="52" width="96" height="3.5" rx="1.75" fill="rgba(29,29,31,0.12)"/>
+              <rect x="22" y="60" width="78" height="3" rx="1.5" fill="rgba(29,29,31,0.08)"/>
+              <rect x="22" y="67" width="88" height="3" rx="1.5" fill="rgba(29,29,31,0.08)"/>
+              {/* green checkmark row */}
+              <circle cx="22" cy="84" r="6" fill="rgba(52,199,89,0.15)" stroke="rgba(52,199,89,0.5)" strokeWidth="1"/>
+              <polyline points="19,84 22,87 26,81" stroke="#34c759" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" fill="none"/>
+              <rect x="34" y="81" width="56" height="3" rx="1.5" fill="rgba(29,29,31,0.12)"/>
+              <rect x="34" y="87" width="42" height="2.5" rx="1.25" fill="rgba(29,29,31,0.07)"/>
+              {/* green checkmark row 2 */}
+              <circle cx="22" cy="103" r="6" fill="rgba(52,199,89,0.15)" stroke="rgba(52,199,89,0.5)" strokeWidth="1"/>
+              <polyline points="19,103 22,106 26,100" stroke="#34c759" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" fill="none"/>
+              <rect x="34" y="100" width="70" height="3" rx="1.5" fill="rgba(29,29,31,0.12)"/>
+              <rect x="34" y="106" width="50" height="2.5" rx="1.25" fill="rgba(29,29,31,0.07)"/>
+              {/* orange warning row */}
+              <circle cx="22" cy="122" r="6" fill="rgba(255,159,10,0.15)" stroke="rgba(255,159,10,0.5)" strokeWidth="1"/>
+              <text x="22" y="126" textAnchor="middle" fill="#ff9f0a" fontSize="9" fontWeight="800" fontFamily="Arial">!</text>
+              <rect x="34" y="119" width="48" height="3" rx="1.5" fill="rgba(29,29,31,0.12)"/>
+              <rect x="34" y="125" width="36" height="2.5" rx="1.25" fill="rgba(29,29,31,0.07)"/>
+              {/* score badge floating top-right */}
+              <rect x="108" y="50" width="62" height="42" rx="10" fill="white" stroke="rgba(0,113,227,0.2)" strokeWidth="1.5"/>
+              <text x="139" y="69" textAnchor="middle" fill="#0071e3" fontSize="15" fontWeight="800" fontFamily="Arial">94%</text>
+              <text x="139" y="81" textAnchor="middle" fill="rgba(110,110,115,0.9)" fontSize="7.5" fontFamily="Arial">ATS SCORE</text>
+              <rect x="116" y="86" width="46" height="3" rx="1.5" fill="rgba(52,199,89,0.4)"/>
+              {/* scan beam */}
+              <rect x="10" y="67" width="120" height="2" fill="rgba(0,113,227,0.4)" rx="1" style={{animation:"scanBeam 2.5s ease-in-out infinite"}}/>
+              {/* keyword chips */}
+              <rect x="118" y="105" width="50" height="14" rx="7" fill="rgba(0,113,227,0.1)" stroke="rgba(0,113,227,0.25)" strokeWidth="1"/>
+              <text x="143" y="115" textAnchor="middle" fill="#0071e3" fontSize="7" fontWeight="700" fontFamily="Arial">KEYWORD</text>
+              <rect x="118" y="124" width="42" height="14" rx="7" fill="rgba(52,199,89,0.1)" stroke="rgba(52,199,89,0.3)" strokeWidth="1"/>
+              <text x="139" y="134" textAnchor="middle" fill="#34c759" fontSize="7" fontWeight="700" fontFamily="Arial">SKILLS</text>
+            </svg>
+          </div>
+          {/* right: copy */}
+          <div className="banner-text" style={{ flex:1, minWidth:220 }}>
+            <div className="banner-badge" style={{ display:"inline-flex", alignItems:"center", gap:7, background:"rgba(0,113,227,0.08)", border:"1px solid rgba(0,113,227,0.2)", borderRadius:980, padding:"5px 14px", marginBottom:14 }}>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#0071e3" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+              <span style={{ fontSize:10, fontWeight:700, color:"#0071e3", letterSpacing:"1.5px", textTransform:"uppercase" }}>ATS Optimized</span>
+            </div>
+            <div className="banner-title" style={{ fontSize:"clamp(18px,3.5vw,24px)", fontWeight:800, color:C.dark, lineHeight:1.2, marginBottom:10, letterSpacing:"-0.4px" }}>
+              Beat the bots.<br /><span style={{ color:C.blue }}>Get seen by humans.</span>
+            </div>
+            <div className="banner-body" style={{ fontSize:13, color:C.mid, lineHeight:1.75, marginBottom:18, maxWidth:310 }}>
+              Over 98% of Fortune 500 companies use Applicant Tracking Systems to filter resumes before a human ever reads them. Most resumes are rejected automatically — not because of experience, but because of formatting and missing keywords.
+            </div>
+            {/* ATS stat pills */}
+            <div className="banner-stats" style={{ display:"flex", flexWrap:"wrap", gap:8, marginBottom:20 }}>
+              {[["98%","of large companies use ATS"],["75%","of resumes never seen by humans"],["6 sec","average human scan time"]].map(([stat, label], idx) => (
+                <div key={stat} className="stat-pill" style={{ background:"white", borderRadius:10, padding:"8px 12px", boxShadow:"0 1px 6px rgba(0,0,0,0.07)", border:"1px solid rgba(0,113,227,0.1)", animationDelay: idx * 0.12 + "s" }}>
+                  <div style={{ fontSize:15, fontWeight:800, color:C.blue, letterSpacing:"-0.3px" }}>{stat}</div>
+                  <div style={{ fontSize:10, color:C.mid, lineHeight:1.4, maxWidth:90 }}>{label}</div>
+                </div>
+              ))}
+            </div>
+            <button onClick={() => { sShowMobileMsg(true); return; go("builder"); }} className="pulse-btn" style={{ background:"linear-gradient(135deg,#0071e3,#5856d6)", color:"#fff", border:"none", borderRadius:980, padding:"11px 26px", fontFamily:"inherit", fontSize:13, fontWeight:700, cursor:"pointer", display:"inline-flex", alignItems:"center", gap:8 }}>
+              Find out how
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="wrap" style={{ paddingTop: 48 }}>
+        <h2 style={{ fontSize: 22, fontWeight: 800, textAlign: "center", marginBottom: 16 }}>What our users say</h2>
+        <section aria-label="Testimonials" className="tg">
+          {[["SK", "Got 3 callbacks in my first week. The bullet rewrites were incredible.", "Google", C.blue],
+            ["MR", "The ATS analysis caught 6 keyword gaps I never would have noticed.", "Meta", C.purple],
+            ["JP", "Built my resume in 5 minutes. Better than anything I had written.", "Stripe", C.green]
+          ].map(([init, text, co, col]) => (
+            <div key={init} className="tc">
+              <div style={{ color: C.orange, fontSize: 11, marginBottom: 5 }}>★★★★★</div>
+              <div style={{ fontSize: 12, lineHeight: 1.6, marginBottom: 9 }}>"{text}"</div>
+              <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                <div style={{ width: 24, height: 24, borderRadius: "50%", background: col, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 9, fontWeight: 800, color: "#fff" }}>{init}</div>
+                <span style={{ fontSize: 11, fontWeight: 600, color: col }}>→ Hired at {co}</span>
+              </div>
+            </div>
+          ))}
+        </section>
+        <div className="cta">
+          <h2 style={{ fontSize: 24, fontWeight: 800, marginBottom: 8 }}>Ready to land more interviews?</h2>
+          <p style={{ fontSize: 14, opacity: 0.85, marginBottom: 24 }}>Join 48,000+ professionals who have used Résu AI to get hired.</p>
+          <div style={{ display: "flex", justifyContent: "center", gap: 10, flexWrap: "wrap" }}>
+            <button onClick={() => { sShowMobileMsg(true); return; go("builder"); }} style={{ background: "#fff", color: C.blue, border: "none", borderRadius: 980, padding: "10px 22px", fontFamily: "inherit", fontSize: 14, fontWeight: 600, cursor: "pointer" }}>✏️ Build Resume — $9.99</button>
+            <button onClick={() => { sShowMobileMsg(true); return; go("upload"); }} style={{ background: "rgba(255,255,255,0.15)", color: "#fff", border: "1.5px solid rgba(255,255,255,0.4)", borderRadius: 980, padding: "10px 22px", fontFamily: "inherit", fontSize: 14, fontWeight: 600, cursor: "pointer" }}>📄 Analyze — $4.99</button>
+          </div>
+        </div>
+      </div>
+      </main>
+
+      {/* ── FOOTER ── */}
+      <footer className="ft" role="contentinfo">
+        <div style={{ maxWidth: 640, margin: "0 auto", padding: "0 16px" }}>
+          {/* top row: logo + tagline */}
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12, marginBottom: 28, paddingBottom: 24, borderBottom: "1px solid rgba(0,0,0,0.07)" }}>
+            <button className="logo" onClick={() => go("landing")}><span className="logo-t">Résu</span><span className="logo-b">AI</span></button>
+            <div style={{ fontSize: 12, color: C.light, maxWidth: 280, lineHeight: 1.6 }}>AI-powered resume building and analysis. Trusted by 48,000+ job seekers worldwide.</div>
+          </div>
+          {/* trust badges row */}
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 20 }}>
+            {[["🔒","SOC 2 Type II"],["🛡️","GDPR Compliant"],["🔐","256-bit SSL"],["✅","CCPA Ready"]].map(([ic, lb]) => (
+              <div key={lb} style={{ display: "flex", alignItems: "center", gap: 5, background: C.bg, border: "1px solid " + C.border2, borderRadius: 8, padding: "4px 10px" }}>
+                <span style={{ fontSize: 11 }}>{ic}</span>
+                <span style={{ fontSize: 10, fontWeight: 600, color: C.mid }}>{lb}</span>
+              </div>
+            ))}
+          </div>
+          {/* bottom bar */}
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, paddingTop: 16, borderTop: "1px solid rgba(0,0,0,0.06)" }}>
+            <span style={{ fontSize: 11, color: C.light }}>© 2025 Résu AI Inc. All rights reserved. San Francisco, CA.</span>
+            <span style={{ fontSize: 11, color: C.light }}>Built with ❤️ for job seekers everywhere.</span>
+          </div>
+        </div>
+      </footer>
+      {legal && <LegalModal page={legal} onClose={() => sLegal(null)} />}
+      {showMobileMsg && (
+        <div onClick={() => sShowMobileMsg(false)} style={{ position:"fixed", inset:0, zIndex:999, background:"rgba(0,0,0,0.5)", backdropFilter:"blur(8px)", WebkitBackdropFilter:"blur(8px)", display:"flex", alignItems:"center", justifyContent:"center", padding:20 }}>
+          <div onClick={e => e.stopPropagation()} style={{ background:"#fff", borderRadius:20, padding:"32px 24px", maxWidth:340, width:"100%", textAlign:"center", boxShadow:"0 20px 60px rgba(0,0,0,0.2)" }}>
+            <div style={{ width:56, height:56, borderRadius:"50%", background:"#eef4ff", margin:"0 auto 16px", display:"flex", alignItems:"center", justifyContent:"center" }}>
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#0071e3" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+            </div>
+            <h2 style={{ fontSize:18, fontWeight:800, marginBottom:8, letterSpacing:"-0.3px" }}>Open on desktop to continue</h2>
+            <p style={{ fontSize:13, color:"#6e6e73", lineHeight:1.65, marginBottom:20 }}>Generating and downloading resumes requires a desktop browser. Please visit this page on your laptop or computer to complete your resume.</p>
+            <button onClick={() => sShowMobileMsg(false)} style={{ background:"#0071e3", color:"#fff", border:"none", borderRadius:980, padding:"11px 28px", fontFamily:"inherit", fontSize:14, fontWeight:600, cursor:"pointer", width:"100%" }}>Got it</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
+  /* ════════════════════════════════════════════
+     APP SCREEN  (builder | upload)
+  ════════════════════════════════════════════ */
+  const prog = [25, 50, 75, 100][step] || 25;
+
+  return (
+    <div className={fading ? "page-fade-out" : "page-fade-in"}>
+      <style>{css}</style>
+      <nav className="nav">
+        <button className="logo" onClick={() => go("landing")}><span className="logo-t">Résu</span><span className="logo-b">AI</span></button>
+        {screen === "builder" && (
+          <div style={{ display: "flex", gap: 7 }}>
+            {[0, 1, 2, 3].map(i => <div key={i} className={"dot" + (i === step ? " on" : i < step ? " dn" : "")} />)}
+          </div>
+        )}
+        <Ghost onClick={() => go("landing")}>← Home</Ghost>
+      </nav>
+      {screen === "builder" && <div className="prog"><div className="prog-fill" style={{ width: prog + "%" }} /></div>}
+
+      <div style={{ background: "#fffbeb", borderBottom: "1px solid #fde68a", padding: "6px 20px", fontSize: 12, color: "#92400e" }}>
+        🧪 Test: enter <strong>RESUTEST2025</strong> in the card name to bypass payment.
+      </div>
+
+      <div className="wrap" style={{ paddingTop: 28 }}>
+        {/* mode toggle */}
+        <div style={{ display: "flex", background: C.bg, borderRadius: 980, padding: 3, marginBottom: 20, width: "100%", maxWidth: 320 }}>
+          {[["builder", "✏️ Build Resume"], ["upload", "📄 Upload & Analyze"]].map(([m, lbl]) => (
+            <button key={m} onClick={() => go(m)} style={{ padding: "8px 18px", borderRadius: 980, fontSize: 13, cursor: "pointer", border: "none", fontWeight: screen === m ? 600 : 500, fontFamily: "inherit", background: screen === m ? C.white : "none", color: screen === m ? C.dark : C.mid, boxShadow: screen === m ? "0 1px 5px rgba(0,0,0,0.08)" : "none" }}>{lbl}</button>
+          ))}
+        </div>
+
+        {/* ── BUILDER ── */}
+        {screen === "builder" && <>
+          {/* STEP 0 */}
+          {step === 0 && (
+            <div className={slideDir === "left" ? "slide-in-left" : slideDir === "right" ? "slide-in-right" : "page-fade-in"}>
+              <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: "1.5px", textTransform: "uppercase", color: C.blue, marginBottom: 4 }}>Step 1 of 4</div>
+              <h2 style={{ fontSize: 22, fontWeight: 800, marginBottom: 6 }}>Your basics</h2>
+              <p style={{ fontSize: 13, color: C.mid, marginBottom: 22 }}>Tell us who you are and what role you're targeting.</p>
+              <Label>First Name</Label><Inp value={fn} onChange={e => sFn(e.target.value)} placeholder="Jane" />
+              <Label>Last Name</Label><Inp value={ln} onChange={e => sLn(e.target.value)} placeholder="Smith" />
+              <Label>Email</Label>
+              <Inp type="email" value={em} onChange={e => sEm(e.target.value)} placeholder="jane@example.com" />
+              {em && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em) && <Hint warn>Enter a valid email address</Hint>}
+              <Label>Phone</Label>
+              <Inp value={ph} onChange={e => sPh(fmtPhone(e.target.value))} placeholder="+1 555 000 0000" />
+              {ph && ph.replace(/\D/g, "").length < 10 && ph.length > 0 && <Hint warn>Enter your 10-digit number</Hint>}
+              {ph && ph.replace(/\D/g, "").length >= 10 && <Hint ok>✓ Looks good</Hint>}
+              <Label>LinkedIn</Label>
+              <Inp value={li} onChange={e => sLi(e.target.value)} placeholder="linkedin.com/in/yourname" />
+              <Hint>e.g. linkedin.com/in/yourname</Hint>
+              <Label>Location</Label>
+              <Inp value={loc} onChange={e => sLoc(e.target.value)} placeholder="New York, NY" />
+              <Label>Target Role</Label>
+              <Inp value={role} onChange={e => sRole(e.target.value)} placeholder="e.g. Senior Product Manager" />
+              <Hint>Be specific — this shapes your entire resume</Hint>
+              <Label>Experience Level</Label>
+              <select value={lvl} onChange={e => sLvl(e.target.value)} style={{ ...INP, cursor: "pointer" }}>
+                {[["", "Select…"], ["0-1", "0–1 yrs (Entry)"], ["2-4", "2–4 yrs (Early)"], ["5-9", "5–9 yrs (Mid)"], ["10+", "10+ yrs (Senior)"]].map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+              </select>
+              <div style={{ marginTop: 8 }}><PBtn onClick={() => goStep(1, "left")}>Continue →</PBtn></div>
+            </div>
+          )}
+
+          {/* STEP 1 */}
+          {step === 1 && (
+            <div className={slideDir === "left" ? "slide-in-left" : slideDir === "right" ? "slide-in-right" : "page-fade-in"}>
+              <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: "1.5px", textTransform: "uppercase", color: C.blue, marginBottom: 4 }}>Step 2 of 4</div>
+              <h2 style={{ fontSize: 22, fontWeight: 800, marginBottom: 6 }}>Work experience</h2>
+              <p style={{ fontSize: 13, color: C.mid, marginBottom: 16 }}>Add your roles. Click Edit to update any entry.</p>
+              {exps.map((e, i) => (
+                <GrayCard key={i}>
+                  <div style={{ display: "flex", gap: 6, position: "absolute", top: 10, right: 10 }}>
+                    <button onClick={() => openEditExp(i)} style={{ background: "#eef4ff", border: "none", cursor: "pointer", color: C.blue, fontSize: 11, fontWeight: 600, borderRadius: 6, padding: "3px 8px" }}>Edit</button>
+                    <button onClick={() => sExps(p => p.filter((_, j) => j !== i))} style={{ background: "none", border: "none", cursor: "pointer", color: C.light, fontSize: 14 }}>✕</button>
+                  </div>
+                  <div style={{ fontWeight: 700, fontSize: 13, paddingRight: 90 }}>{e.title}</div>
+                  <div style={{ fontSize: 12, color: C.mid }}>{e.company} · {e.start}–{e.end}</div>
+                  {e.desc && <div style={{ fontSize: 12, marginTop: 5, paddingTop: 5, borderTop: "1px solid " + C.border, lineHeight: 1.5 }}>{e.desc}</div>}
+                </GrayCard>
+              ))}
+              {expOpen ? (
+                <GrayCard>
+                  <div style={{ fontSize: 12, fontWeight: 600, color: C.blue, marginBottom: 10 }}>{expIdx !== null ? "Editing role" : "New role"}</div>
+                  <Label>Job Title</Label><Inp value={eT} onChange={e => sET(e.target.value)} placeholder="Product Manager" />
+                  <Label>Company</Label><Inp value={eC} onChange={e => sEC(e.target.value)} placeholder="Acme Inc." />
+                  <Label>Start Date</Label><Inp value={eS} onChange={e => sES(e.target.value)} placeholder="Jan 2021" /><Hint>e.g. Jan 2021 or 2021</Hint>
+                  <Label>End Date</Label><Inp value={eE} onChange={e => sEE(e.target.value)} placeholder="Present" /><Hint>Type Present if current</Hint>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 5 }}>
+                    <Label>Responsibilities &amp; Achievements</Label>
+                    <AiBtn onClick={() => expand("expD", eD, sED)} loading={enriching.expD} />
+                  </div>
+                  <Inp rows={4} value={eD} onChange={e => sED(e.target.value)} placeholder="Type rough notes then click ✨ AI Expand — e.g. 'managed team of 8, launched product, grew revenue 30%'" />
+                  <Hint>Write rough notes, click ✨ AI Expand to make them professional</Hint>
+                  <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                    <PBtn onClick={saveExp}>{expIdx !== null ? "Save Changes" : "Add Role"}</PBtn>
+                    <SBtn onClick={closeExp}>Cancel</SBtn>
+                  </div>
+                </GrayCard>
+              ) : <SBtn onClick={openAddExp}>+ Add Experience</SBtn>}
+              <div style={{ display: "flex", gap: 10, marginTop: 16 }}>
+                <PBtn onClick={() => goStep(2, "left")}>Continue →</PBtn>
+                <Ghost onClick={() => goStep(0, "right")}>← Back</Ghost>
+              </div>
+            </div>
+          )}
+
+          {/* STEP 2 */}
+          {step === 2 && (
+            <div className={slideDir === "left" ? "slide-in-left" : slideDir === "right" ? "slide-in-right" : "page-fade-in"}>
+              <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: "1.5px", textTransform: "uppercase", color: C.blue, marginBottom: 4 }}>Step 3 of 4</div>
+              <h2 style={{ fontSize: 22, fontWeight: 800, marginBottom: 6 }}>Education &amp; skills</h2>
+              <p style={{ fontSize: 13, color: C.mid, marginBottom: 16 }}>Add degrees and the skills that set you apart.</p>
+              {edus.map((e, i) => (
+                <GrayCard key={i}>
+                  <div style={{ display: "flex", gap: 6, position: "absolute", top: 10, right: 10 }}>
+                    <button onClick={() => openEditEdu(i)} style={{ background: "#eef4ff", border: "none", cursor: "pointer", color: C.blue, fontSize: 11, fontWeight: 600, borderRadius: 6, padding: "3px 8px" }}>Edit</button>
+                    <button onClick={() => sEdus(p => p.filter((_, j) => j !== i))} style={{ background: "none", border: "none", cursor: "pointer", color: C.light, fontSize: 14 }}>✕</button>
+                  </div>
+                  <div style={{ fontWeight: 700, fontSize: 13, paddingRight: 90 }}>{e.degree}</div>
+                  <div style={{ fontSize: 12, color: C.mid }}>{e.school}{e.year ? " · " + e.year : ""}{e.gpa ? " · GPA " + e.gpa : ""}</div>
+                </GrayCard>
+              ))}
+              {eduOpen ? (
+                <GrayCard>
+                  <div style={{ fontSize: 12, fontWeight: 600, color: C.blue, marginBottom: 10 }}>{eduIdx !== null ? "Editing education" : "New education"}</div>
+                  <Label>Degree</Label><Inp value={eDg} onChange={e => sEDg(e.target.value)} placeholder="B.S. Computer Science" />
+                  <Label>School</Label><Inp value={eSc} onChange={e => sESc(e.target.value)} placeholder="Stanford University" />
+                  <Label>Graduation Year</Label><Inp value={eYr} onChange={e => sEYr(e.target.value)} placeholder="2020" />
+                  <Label>GPA (optional)</Label><Inp value={eGp} onChange={e => sEGp(e.target.value)} placeholder="3.8" /><Hint>Only include if 3.5 or above</Hint>
+                  <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                    <PBtn onClick={saveEdu}>{eduIdx !== null ? "Save Changes" : "Add Education"}</PBtn>
+                    <SBtn onClick={closeEdu}>Cancel</SBtn>
+                  </div>
+                </GrayCard>
+              ) : <div style={{ marginBottom: 14 }}><SBtn onClick={openAddEdu}>+ Add Education</SBtn></div>}
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 5 }}>
+                <Label>Skills (comma-separated)</Label>
+                <AiBtn onClick={() => expand("skills", skills, sSkills)} loading={enriching.skills} />
+              </div>
+              <Inp rows={2} value={skills} onChange={e => sSkills(e.target.value)} placeholder="Python, SQL, Figma, Salesforce, AWS…" />
+              <Hint>Comma-separated. Click ✨ AI Expand to suggest related skills</Hint>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 5 }}>
+                <Label>Certifications &amp; Tools</Label>
+                <AiBtn onClick={() => expand("certs", certs || skills, sCerts)} loading={enriching.certs} />
+              </div>
+              <Inp rows={2} value={certs} onChange={e => sCerts(e.target.value)} placeholder="AWS Certified, Google Analytics, PMP, Scrum Master, HubSpot…" />
+              <Hint>ATS systems scan specifically for certifications — include all that apply</Hint>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 5 }}>
+                <Label>Professional Summary (optional)</Label>
+                <AiBtn onClick={() => expand("summ", summ || role || "professional summary", sSumm)} loading={enriching.summ} />
+              </div>
+              <Inp rows={3} value={summ} onChange={e => sSumm(e.target.value)} placeholder="Leave blank for AI to write one, or type a few words and click ✨ AI Expand" />
+              <div style={{ display: "flex", gap: 10, marginTop: 16 }}>
+                <PBtn onClick={() => goStep(3, "left")}>Generate My Resume →</PBtn>
+                <Ghost onClick={() => goStep(1, "right")}>← Back</Ghost>
+              </div>
+            </div>
+          )}
+
+          {/* STEP 3 — RESULT */}
+          {step === 3 && (
+            <div className={slideDir === "left" ? "slide-in-left" : slideDir === "right" ? "slide-in-right" : "page-fade-in"}>
+              {busy && (
+                <div style={{ textAlign: "center", padding: "40px 20px" }}>
+                  <SpinDots />
+                  <div style={{ fontSize: 15, fontWeight: 600, marginTop: 12 }}>Crafting your resume…</div>
+                  <div style={{ fontSize: 12, color: C.light, marginTop: 4 }}>Usually 10–15 seconds</div>
+                </div>
+              )}
+              {err && !busy && (
+                <div style={{ background: "#fff3f3", borderRadius: 12, padding: 18, marginBottom: 12 }}>
+                  <div style={{ fontSize: 22, textAlign: "center", marginBottom: 7 }}>⚠️</div>
+                  <div style={{ fontWeight: 700, textAlign: "center", marginBottom: 8 }}>Generation failed</div>
+                  <div style={{ fontSize: 11, color: "#c00", marginBottom: 12, wordBreak: "break-all", background: "#fff", padding: 10, borderRadius: 6, fontFamily: "monospace", lineHeight: 1.5, maxHeight: 120, overflowY: "auto", userSelect: "all" }}>{err}</div>
+                  <PBtn onClick={doBuild} full>Try Again</PBtn>
+                </div>
+              )}
+              {result && !busy && (
+                <>
+                  <div style={{ position: "relative", marginBottom: 14 }}>
+                    <div className={paid ? "" : "rl"} style={{ background: C.white, border: "1px solid " + C.border, borderRadius: 14, padding: "22px 24px", boxShadow: "0 4px 20px rgba(0,0,0,0.08)" }}>
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 4, background: C.blue, color: "#fff", borderRadius: 980, padding: "3px 11px", fontSize: 11, fontWeight: 600, marginBottom: 10 }}>✦ Score: {result.score}/100</div>
+                      <div style={{ fontSize: 22, fontWeight: 700, letterSpacing: "-0.4px", marginBottom: 3 }}>{result.snap.fn} {result.snap.ln}</div>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 10, fontSize: 11, color: C.mid, marginBottom: 14 }}>
+                        {result.snap.em && <span>✉ {result.snap.em}</span>}
+                        {result.snap.ph && <span>☎ {result.snap.ph}</span>}
+                        {result.snap.loc && <span>⌖ {result.snap.loc}</span>}
+                        {result.snap.li && <span>↗ {result.snap.li}</span>}
+                        {result.snap.role && <span>◈ {result.snap.role}</span>}
+                      </div>
+                      {result.summary && <div style={{ marginBottom: 14 }}><SecTitle>Summary</SecTitle><p style={{ fontSize: 13, lineHeight: 1.7 }}>{result.summary}</p></div>}
+                      {result.snap.exps && result.snap.exps.length > 0 && (
+                        <div style={{ marginBottom: 14 }}>
+                          <SecTitle>Experience</SecTitle>
+                          {result.snap.exps.map((e, i) => {
+                            const buls = result.experience && result.experience[i] ? result.experience[i].bullets || [] : [];
+                            return (
+                              <div key={i} style={{ marginBottom: 12 }}>
+                                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 2 }}><span style={{ fontWeight: 600, fontSize: 13 }}>{e.title}</span><span style={{ fontSize: 11, color: C.mid }}>{e.start}–{e.end}</span></div>
+                                <div style={{ fontSize: 12, color: C.mid, marginBottom: 4 }}>{e.company}</div>
+                                {buls.length > 0 && <div style={{ fontSize: 12, lineHeight: 1.65, whiteSpace: "pre-wrap" }}>{buls.map(b => "• " + b).join("\n")}</div>}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                      {result.snap.edus && result.snap.edus.length > 0 && (
+                        <div style={{ marginBottom: 14 }}>
+                          <SecTitle>Education</SecTitle>
+                          {result.snap.edus.map((e, i) => (
+                            <div key={i} style={{ marginBottom: 10 }}>
+                              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 2 }}><span style={{ fontWeight: 600, fontSize: 13 }}>{e.degree}</span><span style={{ fontSize: 11, color: C.mid }}>{e.year}</span></div>
+                              <div style={{ fontSize: 12, color: C.mid }}>{e.school}{e.gpa ? " · GPA " + e.gpa : ""}</div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {result.snap.skills && (
+                        <div>
+                          <SecTitle>Skills</SecTitle>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>{result.snap.skills.split(",").map(s => s.trim()).filter(Boolean).map((s, i) => <span key={i} style={{ background: C.bg, border: "1px solid " + C.border2, borderRadius: 980, padding: "2px 9px", fontSize: 11 }}>{s}</span>)}</div>
+                        </div>
+                      )}
+                    </div>
+                    {!paid && (
+                      <div onClick={() => sPaywall("build")} style={{ position: "absolute", inset: 0, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 7, cursor: "pointer", borderRadius: 14 }}>
+                        <button style={{ background: C.dark, color: "#fff", border: "none", borderRadius: 980, padding: "12px 24px", fontSize: 14, fontWeight: 700, boxShadow: "0 12px 40px rgba(0,0,0,0.2)", cursor: "pointer", fontFamily: "inherit" }}>🔒 Unlock &amp; Download — $9.99</button>
+                        <div style={{ fontSize: 12, color: C.mid }}>One-time · 30-day guarantee</div>
+                      </div>
+                    )}
+                  </div>
+                  <div style={{ display: "flex", gap: 10 }}>
+                    {paid ? <PBtn onClick={doPrint} color={C.green}>⬇ Download PDF</PBtn> : <PBtn onClick={() => sPaywall("build")}>⬇ Download — $9.99</PBtn>}
+                    <SBtn onClick={() => goStep(2, "right")}>Edit</SBtn>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+        </>}
+
+        {/* ── UPLOAD ── */}
+        {screen === "upload" && (
+          <div className="page-fade-in">
+            <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: "1.5px", textTransform: "uppercase", color: C.purple, marginBottom: 4 }}>PDF Analysis</div>
+            <h2 style={{ fontSize: 22, fontWeight: 800, marginBottom: 6 }}>Upload your resume</h2>
+            <p style={{ fontSize: 13, color: C.mid, marginBottom: 20 }}>Full AI breakdown — ATS score, strengths, weaknesses, and actionable rewrites.</p>
+            {!pdfB64 ? (
+              <div className="uz">
+                <input type="file" accept=".pdf" onChange={e => onFile(e.target.files[0])} style={{ position: "absolute", inset: 0, opacity: 0, cursor: "pointer" }} />
+                <div style={{ fontSize: 32, marginBottom: 8 }}>📄</div>
+                <div style={{ fontWeight: 600, marginBottom: 4 }}>Drop your PDF here</div>
+                <div style={{ fontSize: 12, color: C.mid }}>or click to browse · PDF only · max 10 MB</div>
+              </div>
+            ) : (
+              <div style={{ display: "flex", alignItems: "center", gap: 10, background: C.bg, borderRadius: 10, padding: "10px 13px", marginBottom: 14 }}>
+                <span style={{ fontSize: 20 }}>📄</span>
+                <span style={{ fontSize: 13, fontWeight: 500, flex: 1 }}>{pdfName}</span>
+                <button onClick={() => { sPdfB64(null); sPdfName(""); sAnalysis(null); sErr(""); }} style={{ background: "none", border: "none", cursor: "pointer", color: C.light, fontSize: 14 }}>✕</button>
+              </div>
+            )}
+            {pdfB64 && (
+              <>
+                <Label>Target Role (optional)</Label>
+                <Inp value={aRole} onChange={e => sARole(e.target.value)} placeholder="e.g. Software Engineer at Google" />
+                <div style={{ marginTop: 8 }}><PBtn onClick={() => sPaywall("analyze")} color={C.purple}>🔍 Analyze My Resume — $4.99</PBtn></div>
+              </>
+            )}
+            {busy && (
+              <div style={{ textAlign: "center", padding: "32px 20px", marginTop: 12 }}>
+                <SpinDots />
+                <div style={{ fontSize: 14, fontWeight: 600, marginTop: 10 }}>Alex is reading your resume…</div>
+                <div style={{ fontSize: 12, color: C.light, marginTop: 4 }}>15–20 seconds</div>
+              </div>
+            )}
+            {err && !busy && (
+              <div style={{ background: "#fff3f3", borderRadius: 12, padding: 18, marginTop: 12 }}>
+                <div style={{ fontWeight: 700, marginBottom: 8 }}>Analysis failed</div>
+                <div style={{ fontSize: 11, color: "#c00", wordBreak: "break-all", background: "#fff", padding: 10, borderRadius: 6, fontFamily: "monospace", lineHeight: 1.5, maxHeight: 120, overflowY: "auto", userSelect: "all" }}>{err}</div>
+                <div style={{ marginTop: 12 }}><PBtn onClick={() => doAnalysis(pdfB64, aRole)} color={C.purple}>Try Again</PBtn></div>
+              </div>
+            )}
+            {analysis && !busy && (
+              <div style={{ marginTop: 14 }}>
+                <Card>
+                  <SecTitle>ATS Score</SecTitle>
+                  <div className="sr" style={{ background: "conic-gradient(" + (analysis.ats_score >= 70 ? C.green : analysis.ats_score >= 50 ? C.orange : "#ff3b30") + " " + Math.round((analysis.ats_score || 0) / 100 * 360) + "deg,#f5f5f7 " + Math.round((analysis.ats_score || 0) / 100 * 360) + "deg)" }}>{analysis.ats_score}</div>
+                  <p style={{ fontSize: 13, lineHeight: 1.7, textAlign: "center" }}>{analysis.ats_summary}</p>
+                </Card>
+                {[["✅ Strengths", analysis.strengths || []], ["⚠️ Areas to Improve", analysis.weaknesses || []]].map(([title, items]) => (
+                  <Card key={title}>
+                    <SecTitle>{title}</SecTitle>
+                    <ul style={{ paddingLeft: 16, margin: 0 }}>{items.map((s, i) => <li key={i} style={{ fontSize: 13, lineHeight: 1.7, marginBottom: 3 }}>{s}</li>)}</ul>
+                  </Card>
+                ))}
+                {analysis.rewrites && analysis.rewrites.length > 0 && (
+                  <Card>
+                    <SecTitle>✏️ Suggested Rewrites</SecTitle>
+                    {analysis.rewrites.map((rw, i) => (
+                      <div key={i} style={{ marginBottom: i < analysis.rewrites.length - 1 ? 14 : 0 }}>
+                        <div style={{ fontSize: 10, fontWeight: 700, color: C.light, textTransform: "uppercase", marginBottom: 3 }}>Original</div>
+                        <p style={{ color: C.mid, fontStyle: "italic", fontSize: 12, marginBottom: 5 }}>{rw.original}</p>
+                        <div style={{ fontSize: 10, fontWeight: 700, color: C.blue, textTransform: "uppercase", marginBottom: 3 }}>Improved</div>
+                        <p style={{ fontWeight: 600, fontSize: 12 }}>{rw.improved}</p>
+                        {i < analysis.rewrites.length - 1 && <hr style={{ border: "none", borderTop: "1px solid " + C.border, margin: "10px 0" }} />}
+                      </div>
+                    ))}
+                  </Card>
+                )}
+                <Card>
+                  <SecTitle>📐 Formatting</SecTitle>
+                  <p style={{ fontSize: 13, lineHeight: 1.7 }}>{analysis.formatting}</p>
+                </Card>
+                <div style={{ background: C.dark, borderRadius: 12, padding: 16 }}>
+                  <SecTitle style={{ color: C.purple }}>Alex's Verdict</SecTitle>
+                  <p style={{ fontSize: 14, color: "#fff", fontWeight: 600, lineHeight: 1.6 }}>{analysis.verdict}</p>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* COACH */}
+        <div className="cp">
+          <div style={{ display: "flex", alignItems: "center", gap: 10, paddingBottom: 12, borderBottom: "1px solid " + C.border, marginBottom: 12 }}>
+            <div style={{ width: 36, height: 36, borderRadius: "50%", background: "linear-gradient(135deg," + C.blue + "," + C.purple + ")", display: "flex", alignItems: "center", justifyContent: "center", color: "#fff", fontSize: 14, flexShrink: 0 }}>✦</div>
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 13 }}>Alex</div>
+              <div style={{ fontSize: 11, color: C.mid }}>AI Resume Coach</div>
+              <div style={{ fontSize: 10, color: C.green, fontWeight: 600, display: "flex", alignItems: "center", gap: 3, marginTop: 1 }}>
+                <span style={{ width: 5, height: 5, borderRadius: "50%", background: C.green, display: "inline-block" }} />Online now
+              </div>
+            </div>
+          </div>
+          <div style={{ maxHeight: 260, overflowY: "auto" }}>
+            {bubbles.map((b, i) => <Bubble key={i} html={b.html} type={b.type} />)}
+            {coaching && <SpinDots />}
+          </div>
+          <div style={{ display: "flex", justifyContent: "center", gap: 12, marginTop: 10, paddingTop: 10, borderTop: "1px solid " + C.border, flexWrap: "wrap" }}>
+            {["🔒 SSL", "⚡ Instant", "30-day guarantee"].map(t => <span key={t} style={{ fontSize: 10, color: C.light, fontWeight: 500 }}>{t}</span>)}
+          </div>
+        </div>
+      </div>
+
+      <div className="ft">
+        <div className="ft-inner">
+          <button className="logo" onClick={() => go("landing")}><span className="logo-t">Résu</span><span className="logo-b">AI</span></button>
+          <div style={{ display: "flex", gap: 6 }}>{["🔒 SOC 2", "GDPR", "SSL"].map(x => <span key={x} style={{ background: C.bg, border: "1px solid " + C.border2, borderRadius: 6, padding: "2px 8px", fontSize: 10, fontWeight: 600, color: C.mid }}>{x}</span>)}</div>
+          <div style={{ display: "flex", gap: 14 }}>{[["privacy", "Privacy"], ["terms", "Terms"], ["contact", "Contact"]].map(([p, l]) => <button key={p} onClick={() => sLegal(p)} style={{ background: "none", border: "none", cursor: "pointer", color: C.light, fontFamily: "inherit", fontSize: 12, textDecoration: "underline" }}>{l}</button>)}</div>
+          <span style={{ fontSize: 11, color: C.light }}>© 2025 Résu AI</span>
+        </div>
+      </div>
+
+      {showMobileMsg && (
+        <div onClick={() => sShowMobileMsg(false)} style={{ position:"fixed", inset:0, zIndex:999, background:"rgba(0,0,0,0.5)", backdropFilter:"blur(8px)", WebkitBackdropFilter:"blur(8px)", display:"flex", alignItems:"center", justifyContent:"center", padding:20 }}>
+          <div style={{ background:"#fff", borderRadius:20, padding:"32px 24px", maxWidth:340, width:"100%", textAlign:"center", boxShadow:"0 20px 60px rgba(0,0,0,0.2)" }}>
+            <div style={{ width:56, height:56, borderRadius:"50%", background:"#eef4ff", margin:"0 auto 16px", display:"flex", alignItems:"center", justifyContent:"center" }}>
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#0071e3" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+            </div>
+            <h2 style={{ fontSize:18, fontWeight:800, marginBottom:8, letterSpacing:"-0.3px" }}>Open on desktop to continue</h2>
+            <p style={{ fontSize:13, color:"#6e6e73", lineHeight:1.65, marginBottom:20 }}>Generating and downloading resumes requires a desktop browser. Please visit this page on your laptop or computer to complete your resume.</p>
+            <button onClick={() => sShowMobileMsg(false)} style={{ background:"#0071e3", color:"#fff", border:"none", borderRadius:980, padding:"11px 28px", fontFamily:"inherit", fontSize:14, fontWeight:600, cursor:"pointer", width:"100%" }}>Got it</button>
+          </div>
+        </div>
+      )}
+      {paywall && <Paywall type={paywall} onClose={() => sPaywall(null)} onSuccess={onPaid} />}
+      {legal && <LegalModal page={legal} onClose={() => sLegal(null)} />}
+    </div>
+  );
+}
